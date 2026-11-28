@@ -6,7 +6,9 @@ import Quickshell.Io
 Item {
   id: root
   property var snapshot: null
-  readonly property bool online: snapshot !== null && snapshot.brokers > 0
+  readonly property bool available: snapshot !== null
+  readonly property bool brokerOnline: available && snapshot.brokers > 0
+  readonly property double localStarted: available ? (snapshot.local_started ?? 0) : 0
 
   function count(value) {
     return Number.isSafeInteger(value) && value >= 0
@@ -33,7 +35,9 @@ Item {
           const counters = data.counters
           if (data.version === 1 && root.count(data.brokers) && root.count(data.avoided)
               && counters && ["started", "memory_hits", "valkey_hits", "coalesced", "active", "queued"]
-                .every(key => root.count(counters[key])))
+                .every(key => root.count(counters[key]))
+              && (data.local_started === undefined
+                  || (root.count(data.local_started) && data.local_started <= counters.started)))
             report = data
         } catch (_) {}
       }

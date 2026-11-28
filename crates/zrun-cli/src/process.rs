@@ -20,6 +20,7 @@ pub(crate) async fn execute(
     io: &Handle,
     timer: &Timer,
     max_output: usize,
+    native_shell: bool,
     on_spawn: impl FnOnce(),
 ) -> io::Result<ResultRecord> {
     let mut command = Command::new(shell);
@@ -35,6 +36,11 @@ pub(crate) async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    if native_shell {
+        // The broker counts the job. Its native shell must not count the
+        // stages of the same job again.
+        command.env(crate::stats::MANAGED_PARENT, std::process::id().to_string());
+    }
     if !request.args.is_empty() {
         command.arg("zrun").args(request.args.iter());
     }

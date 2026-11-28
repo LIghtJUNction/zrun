@@ -1,9 +1,11 @@
 """Drive literal terminal keystrokes and observe effects before and after Enter."""
 import os
+import json
 import pty
 import re
 import select
 import signal
+import subprocess
 import sys
 import tempfile
 import termios
@@ -27,6 +29,15 @@ def read_until(fd, predicate):
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    runtime = root / "runtime"
+    runtime.mkdir(mode=0o700)
+
+    def local_started():
+        report = subprocess.check_output(
+            [binary, "--stats"], env=dict(os.environ, XDG_RUNTIME_DIR=str(runtime))
+        )
+        return json.loads(report)["local_started"]
+
     (root / "words").mkdir()
     (root / "words" / "multi-a").touch()
     (root / "words" / "multi-b").touch()
@@ -46,7 +57,8 @@ with tempfile.TemporaryDirectory() as tmp:
         os.chdir(root)
         termios.tcsetwinsize(0, (24, 96))
         env = dict(os.environ, TERM="xterm-256color", ZRUN_PROMPT="plain", HOME=tmp,
-                   XDG_STATE_HOME=str(root / "state"), PATH=tmp, ZRUN_SHELL="/missing-shell")
+                   XDG_STATE_HOME=str(root / "state"), XDG_RUNTIME_DIR=str(runtime),
+                   PATH=tmp, ZRUN_SHELL="/missing-shell")
         env.pop("NO_COLOR", None)
         os.execve(binary, [binary, "-i"], env)
 
@@ -68,8 +80,12 @@ with tempfile.TemporaryDirectory() as tmp:
         send(b"zfixture-c\t")
         visible(b"zfixture-command ")
         assert not (root / "ran").exists()
+        assert local_started() == 0
         prompt_after(b"instant")
         assert (root / "ran").read_text() == "instant"
+        assert local_started() == 1
+        prompt_after(b"echo counted")
+        assert local_started() == 2
 
         send(b"zfixture-command words/mu\t")
         visible(b"words/multi-b")

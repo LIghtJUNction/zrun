@@ -5,8 +5,8 @@ import qs.Commons as Commons
 ColumnLayout {
   id: root
 
-  readonly property var counters: Stats.online ? Stats.snapshot.counters : null
-  readonly property double avoided: Stats.online ? Stats.snapshot.avoided : 0
+  readonly property var counters: Stats.available ? Stats.snapshot.counters : null
+  readonly property double avoided: Stats.available ? Stats.snapshot.avoided : 0
   readonly property double total: counters ? counters.started + avoided : 0
   readonly property color ink: Commons.Color.popups.text
   readonly property color accent: Commons.Color.accent
@@ -87,7 +87,7 @@ ColumnLayout {
     }
 
     Rectangle {
-      visible: Stats.online
+      visible: Stats.brokerOnline
       width: Commons.Style.space(6)
       height: width
       radius: width / 2
@@ -95,23 +95,23 @@ ColumnLayout {
     }
 
     Label {
-      visible: Stats.online
-      text: Stats.online ? strings.t("brokers").arg(root.number(Stats.snapshot.brokers)) : ""
+      visible: Stats.brokerOnline
+      text: Stats.brokerOnline ? strings.t("brokers").arg(root.number(Stats.snapshot.brokers)) : ""
       font.pixelSize: Commons.Style.font.bodySmall
       opacity: 0.78
     }
   }
 
   Label {
-    visible: !Stats.online
+    visible: !Stats.available
     Layout.fillWidth: true
     wrapMode: Text.Wrap
     opacity: 0.78
-    text: strings.t(Stats.snapshot ? "waiting" : "unavailable")
+    text: strings.t("unavailable")
   }
 
   RowLayout {
-    visible: Stats.online
+    visible: Stats.available
     Layout.fillWidth: true
     spacing: Commons.Style.space(8)
 
@@ -122,13 +122,13 @@ ColumnLayout {
 
     Metric {
       label: strings.t("avoided")
-      value: Stats.online ? Stats.snapshot.avoided : 0
+      value: root.avoided
       highlighted: true
     }
   }
 
   ColumnLayout {
-    visible: Stats.online
+    visible: Stats.available
     Layout.fillWidth: true
     spacing: Commons.Style.space(5)
 
@@ -161,12 +161,14 @@ ColumnLayout {
   }
 
   ColumnLayout {
-    visible: Stats.online
+    visible: Stats.available
     Layout.fillWidth: true
     spacing: Commons.Style.space(5)
 
     Repeater {
       model: root.counters ? [
+        { key: "local_started", value: Stats.localStarted },
+        { key: "mcp_started", value: root.counters.started - Stats.localStarted },
         { key: "memory_hits", value: root.counters.memory_hits },
         { key: "valkey_hits", value: root.counters.valkey_hits },
         { key: "coalesced", value: root.counters.coalesced }
@@ -191,14 +193,14 @@ ColumnLayout {
   }
 
   Rectangle {
-    visible: Stats.online
+    visible: Stats.available
     Layout.fillWidth: true
     Layout.preferredHeight: 1
     color: root.divider
   }
 
   RowLayout {
-    visible: Stats.online
+    visible: Stats.available
     Layout.fillWidth: true
 
     Label {
@@ -210,6 +212,7 @@ ColumnLayout {
     }
 
     Label {
+      visible: Stats.brokerOnline
       text: root.counters ? strings.t("activity").arg(root.number(root.counters.active))
         .arg(root.number(root.counters.queued)) : ""
       font.pixelSize: Commons.Style.font.caption

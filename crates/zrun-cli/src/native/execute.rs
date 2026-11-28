@@ -56,6 +56,7 @@ impl State {
     pub fn new() -> io::Result<Self> {
         let cwd = std::env::current_dir()?;
         let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+        env.remove(OsStr::new(crate::stats::MANAGED_PARENT));
         env.insert("SHELL".into(), std::env::current_exe()?.into_os_string());
         env.insert("PWD".into(), cwd.as_os_str().into());
         Ok(Self {
@@ -218,6 +219,7 @@ impl State {
             return Ok(false);
         }
         self.change_directory(&directory)?;
+        crate::stats::started_local();
         Ok(true)
     }
     fn builtin(
@@ -351,6 +353,7 @@ impl State {
             }
             _ => return Ok(None),
         };
+        crate::stats::started_local();
         Ok(Some(code))
     }
 }
@@ -680,6 +683,10 @@ fn pipeline(
         }
         // PATH lookup follows the session's exported environment, even after cd and export.
         let mut forwarded = rest;
+        let dispatch_ai = name == "ai"
+            && words
+                .get(n)
+                .is_some_and(|first| first != "command" && first != "exec");
         let mut cmd = if name == "zsh-call"
             && words
                 .get(n)
@@ -702,11 +709,7 @@ fn pipeline(
             zsh.args(["-ic", &format!("{target} \"$@\""), "zrun-zsh-call"]);
             forwarded = args;
             zsh
-        } else if name == "ai"
-            && words
-                .get(n)
-                .is_some_and(|first| first != "command" && first != "exec")
-        {
+        } else if dispatch_ai {
             let mut this = Command::new(std::env::current_exe()?);
             this.arg("ai");
             this
@@ -756,6 +759,9 @@ fn pipeline(
                     signal_group(pipeline.group, libc::SIGCONT);
                 }
             }
+        }
+        if !dispatch_ai {
+            crate::stats::started_local();
         }
     }
     for (index, c) in &mut pipeline.children {

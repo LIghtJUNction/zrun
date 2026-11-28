@@ -59,14 +59,15 @@ MCP 客户端依次使用 `initialize`、`notifications/initialized` 和 `tools/
 
 ### 本地实时统计
 
-`zrun --stats` 返回版本为 1 的 JSON，汇总当前用户、当前运行目录下仍在线的 MCP broker。独立 stdio、TCP 和 Unix broker 都支持统计。转发到共享服务的 stdio 客户端由服务端记一次。每个 broker 启动后从零计数，退出后从汇总移除。独立的 `zrun run`、本地 batch 和交互式 Shell 不进入 MCP 统计。
+`zrun --stats` 返回版本为 1 的 JSON，汇总本地 CLI、原生 Shell 和当前在线的 MCP broker。CLI 和 Shell 的累计数保存在当前用户的运行目录，命令或终端退出后仍可读。MCP broker 从启动开始计数，退出后从汇总移除。经 stdio 或 CLI 转发到共享服务的命令由服务端计一次。
 
-- `started` 统计成功启动的命令进程，包括之后执行失败或超时的命令。
+- `started` 统计直接启动的程序、原生 Shell 已执行的内建命令及外部程序，以及成功启动的受管任务。原生 Shell 的管道按实际执行的阶段计数。受管任务按请求计一次，包括之后执行失败或超时的任务。
+- `local_started` 是 `started` 中由本地 CLI 和 Shell 执行的部分。通过 `--shell`、`--zsh` 或脚本 shebang 交给其他解释器时，zrun 统计解释器启动一次。
 - `memory_hits`、`valkey_hits` 和 `coalesced` 分别统计本地结果命中、Valkey 结果命中和合并到在途任务的请求。三项之和为 `avoided`。
-- `queued` 和 `active` 是当前排队和已被 worker 领取的任务数。后者包括正在查 Valkey 的任务。
-- `brokers: 0` 表示当前没有可读的在线统计。命令文本、工作目录、输出与令牌不写入统计。
+- `queued` 和 `active` 是在线 MCP 服务中当前排队和已被 worker 领取的任务数。后者包括正在查 Valkey 的任务。
+- `brokers` 是当前可读取统计的服务数。为零时仍可读取本地 CLI 和 Shell 计数。统计只保存计数和 MCP 服务的进程标识。
 
-统计快照在有效的私有 `XDG_RUNTIME_DIR` 下按需更新，最多每秒一次；缺少运行目录时 MCP 仍可正常工作。Omarchy 状态栏插件见 [安装说明](../packaging/omarchy/README.md)。
+统计使用私有的 `XDG_RUNTIME_DIR`。变量未设置时可使用现有的 `/run/user/<uid>`。MCP 快照最多每秒写入一次。没有有效的运行目录时，命令仍可执行。Omarchy 状态栏插件见 [安装说明](../packaging/omarchy/README.md)。
 
 
 stdio 采用每行一条 JSON-RPC。HTTP 每次 POST 处理一条消息，请求支持 Content-Length 和 chunked，响应使用 JSON，通知返回 HTTP 202。独立 GET 事件流返回 405。协议版本为 2025-11-25，兼容 2024-11-05、2025-03-26 和 2025-06-18 的初始化流程。 [MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)

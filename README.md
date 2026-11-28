@@ -21,7 +21,7 @@ target/release/zrun run 'printf "%s\n" ready'
 
 [脚本语法](docs/native-script.md) · [MCP、Unix socket、复用协议和 Project Z 集成](docs/agent-shell.md) · [GitHub 预览发行](https://github.com/LIghtJUNction/zrun/releases/tag/v0.1.0-p0.15)
 
-Omarchy 状态栏可实时查看 MCP 命令执行和复用计数。见 [Zrun for Omarchy](packaging/omarchy/README.md)。
+Omarchy 状态栏可实时查看本地 CLI、原生 Shell 和在线 MCP 服务的命令执行与复用计数。见 [Zrun for Omarchy](packaging/omarchy/README.md)。
 
 ## 运行一个任务
 

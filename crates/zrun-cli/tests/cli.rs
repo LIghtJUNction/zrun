@@ -416,7 +416,7 @@ fn live_stats_count_launches_and_reuse_and_drop_exited_brokers() {
             assert_eq!(
                 report,
                 json!({
-                    "version": 1, "brokers": 1, "avoided": 2,
+                    "version": 1, "brokers": 1, "local_started": 0, "avoided": 2,
                     "counters": {
                         "started": 1, "memory_hits": 1, "valkey_hits": 0,
                         "coalesced": 1, "queued": 0, "active": 0
@@ -433,6 +433,106 @@ fn live_stats_count_launches_and_reuse_and_drop_exited_brokers() {
     drop(server);
     assert_eq!(stats()["brokers"], 0);
     assert_eq!(fs::read_dir(directory.0.join("zrun")).unwrap().count(), 0);
+}
+
+#[test]
+fn local_stats_survive_cli_exit_and_count_managed_jobs_once() {
+    let directory = Directory::new();
+    let local = || {
+        let mut command = zrun();
+        command
+            .env("XDG_RUNTIME_DIR", &directory.0)
+            .env_remove("ZRUN_VALKEY_SOCKET");
+        command
+    };
+    let stats = || {
+        lines(&local().arg("--stats").output().unwrap())
+            .pop()
+            .unwrap()
+    };
+
+    for (args, started) in [
+        (&["--help"][..], 0),
+        (&["/bin/true"][..], 1),
+        (&["/missing-zrun-stats-test-program"][..], 1),
+        (
+            &["-c", "echo native | /bin/cat; false && /bin/false"][..],
+            4,
+        ),
+        (&["run", "printf managed; /bin/true"][..], 5),
+        (&["ai", "run", "echo managed; /bin/true"][..], 6),
+    ] {
+        let output = local().args(args).output().unwrap();
+        let expected = if args[0].starts_with("/missing") {
+            127
+        } else if args[0] == "-c" {
+            1
+        } else {
+            0
+        };
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
+        let report = stats();
+        assert_eq!(report["brokers"], 0);
+        assert_eq!(report["local_started"], started, "{args:?}: {report}");
+        assert_eq!(report["counters"]["started"], started);
+    }
+
+    let mut command = local();
+    command.arg("batch");
+    let request = reusable();
+    let results = lines(&process_input(command, &format!("{request}\n{request}\n")));
+    assert_eq!(results.len(), 2);
+    let report = stats();
+    assert_eq!(report["local_started"], 7);
+    assert_eq!(report["avoided"], 1);
+
+    let children: Vec<_> = (0..8)
+        .map(|_| local().arg("/bin/true").spawn().unwrap())
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_eq!(stats()["local_started"], 15);
+}
+
+#[test]
+fn forwarded_cli_commands_are_counted_only_by_the_broker() {
+    let directory = Directory::new();
+    let socket = directory.0.join("mcp.sock");
+    let local = || {
+        let mut command = zrun();
+        command.env("XDG_RUNTIME_DIR", &directory.0);
+        command
+    };
+    let (server, mut stderr) = start(local().args(["ai", "connect", "--unix"]).arg(&socket));
+    startup(&mut stderr);
+
+    let output = local()
+        .env("ZRUN_SOCKET", &socket)
+        .args(["run", "echo forwarded; /bin/true"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"forwarded\n");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = lines(&local().arg("--stats").output().unwrap())
+            .pop()
+            .unwrap();
+        assert_eq!(report["local_started"], 0, "{report}");
+        if report["counters"]["started"] == 1 {
+            assert_eq!(report["brokers"], 1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{report}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(server);
+    let report = lines(&local().arg("--stats").output().unwrap())
+        .pop()
+        .unwrap();
+    assert_eq!(report["counters"]["started"], 0, "{report}");
 }
 
 #[test]

@@ -13,7 +13,7 @@ use crate::executor::Executor;
 
 pub(crate) mod compact;
 mod http;
-pub(crate) use http::runtime_directory;
+pub(crate) use http::{runtime_directory, runtime_subdirectory};
 mod reply;
 
 use self::reply::Reply;
@@ -97,6 +97,7 @@ fn serve_stdio(shell: PathBuf) -> io::Result<()> {
             runtime.io(),
             runtime.timer(),
             &runtime.spawner(),
+            crate::execution::StatsSource::Mcp,
         )?)
     } else {
         None

@@ -21,16 +21,15 @@ Ui.BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: "󰆍"
-    labelText: !root.vertical && Stats.online
+    labelText: !root.vertical && Stats.available
       ? Commons.I18n.formatNumber(Stats.snapshot.counters.started, 0) : ""
     fixedWidth: root.vertical ? -1 : slotSize + (labelText === "" ? 0
       : labelMetrics.advanceWidth + Commons.Style.space(4))
-    active: Stats.online && Stats.snapshot.counters.active > 0
-    tooltipText: !Stats.snapshot ? strings.t("unavailable") : Stats.online
-      ? strings.t("summary")
+    active: Stats.available && Stats.snapshot.counters.active > 0
+    tooltipText: Stats.available ? strings.t("summary")
           .arg(Commons.I18n.formatNumber(Stats.snapshot.counters.started, 0))
           .arg(Commons.I18n.formatNumber(Stats.snapshot.avoided, 0))
-      : strings.t("waiting")
+      : strings.t("unavailable")
 
     TextMetrics {
       id: labelMetrics

@@ -44,7 +44,7 @@ const HELP: &str = "Usage:
   zrun FILE [ARGS...]             Run a native script or its declared interpreter
   zrun -c SCRIPT [ARGS...]        Evaluate a script with inherited terminal I/O
   zrun run SCRIPT                 Run a managed command with captured output
-  zrun --stats                   Print live local MCP broker counters as JSON
+  zrun --stats                   Print local CLI, shell and MCP counters as JSON
   zrun batch [--ready]            Run JSONL commands, optionally emit ready remote batches
   zrun ai [config|connect|run|compact]  Connect an AI client or summarize output
   zrun mcp [--stdio | --http ADDRESS [--unix [PATH]] | --unix [PATH]]
@@ -254,7 +254,8 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
                     .arg("--")
                     .arg(env::current_exe()?)
                     .args(args);
-                enter_shell(command)
+                use std::os::unix::process::CommandExt;
+                Err(command.exec().into())
             }
             #[cfg(not(target_os = "linux"))]
             Err("zmem integration requires Linux".into())
@@ -300,9 +301,10 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
             .as_deref()
             .is_some_and(|arg| !arg.as_encoded_bytes().starts_with(b"-")) =>
         {
-            use std::os::unix::process::CommandExt;
             let name = first.expect("program operand");
-            let error = Command::new(&name).args(args).exec();
+            let mut command = Command::new(&name);
+            command.args(args);
+            let error = stats::exec(command);
             eprintln!("zrun: {}: {error}", name.to_string_lossy());
             Ok(if error.kind() == io::ErrorKind::NotFound {
                 127
@@ -543,7 +545,12 @@ fn selects_self(selected: &std::path::Path) -> bool {
         .is_some_and(|candidate| candidate.dev() == this.dev() && candidate.ino() == this.ino())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+fn enter_shell(command: Command) -> Result<u8, Box<dyn std::error::Error>> {
+    Err(stats::exec(command).into())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 fn enter_shell(mut command: Command) -> Result<u8, Box<dyn std::error::Error>> {
     use std::os::unix::process::CommandExt;
     Err(command.exec().into())

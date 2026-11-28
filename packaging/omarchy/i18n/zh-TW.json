@@ -1,15 +1,16 @@
 {
   "unavailable": "無法讀取 zrun 統計",
-  "waiting": "等待支援統計的本機 zrun MCP 服務",
-  "summary": "已啟動 %1 次 · 避免重複執行 %2 次",
+  "summary": "已執行 %1 次 · 避免重複執行 %2 次",
   "brokers": "%1 個服務上線",
-  "started": "已啟動命令",
+  "started": "已執行指令",
   "avoided": "避免重複執行",
   "memory_hits": "記憶體快取命中",
   "valkey_hits": "Valkey 快取命中",
   "coalesced": "合併處理中的請求",
-  "scope": "自服務啟動以來",
-  "activity": "%1 處理中 · %2 排隊",
-  "reuseShare": "已處理 %2 次請求，其中 %1 次重用了結果或執行中的任務",
-  "noActivity": "服務上線，尚無命令活動"
+  "scope": "本機執行階段目錄內統計",
+  "activity": "MCP %1 處理中 · %2 排隊",
+  "reuseShare": "共 %2 次執行或重用，其中重用 %1 次",
+  "noActivity": "尚無指令活動",
+  "local_started": "CLI 與 Shell",
+  "mcp_started": "MCP 指令"
 }

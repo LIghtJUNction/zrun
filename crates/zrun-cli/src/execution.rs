@@ -401,11 +401,35 @@ struct Shared {
     plugin: Option<Plugin>,
     valkey: Option<crate::valkey::Valkey>,
     shell: PathBuf,
+    native_shell: bool,
+    stats_source: StatsSource,
     directory: PathBuf,
     output_budget: Arc<Budget>,
     raw_output_budget: Arc<Budget>,
     io: Handle,
     timer: Timer,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StatsSource {
+    Local,
+    Mcp,
+}
+
+impl Shared {
+    fn record_local(&self, counters: crate::stats::Counters) {
+        if matches!(self.stats_source, StatsSource::Local) {
+            crate::stats::add_local(counters);
+        }
+    }
+
+    fn record_local_reuse(&self, before: crate::stats::Counters, after: crate::stats::Counters) {
+        self.record_local(crate::stats::Counters {
+            memory_hits: after.memory_hits - before.memory_hits,
+            coalesced: after.coalesced - before.coalesced,
+            ..Default::default()
+        });
+    }
 }
 
 pub(crate) struct Broker {
@@ -418,6 +442,7 @@ impl Broker {
         io: &Handle,
         timer: Timer,
         spawner: &Spawner,
+        stats_source: StatsSource,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -433,7 +458,9 @@ impl Broker {
             gate: Mutex::new(Gate::from_env()?),
             plugin: Plugin::from_env()?,
             valkey: crate::valkey::Valkey::from_env(&shell)?,
+            native_shell: crate::selects_self(&shell),
             shell,
+            stats_source,
             directory: std::env::current_dir()?,
             output_budget: Budget::new(MAX_ENCODED_OUTPUT),
             raw_output_budget: Budget::new(MAX_RAW_OUTPUT),
@@ -494,7 +521,9 @@ impl Broker {
         let submission = Submission::new(request);
         let mut state = self.shared.state.lock().expect("broker state poisoned");
         let previous = state.queue.len();
+        let before = state.counters;
         let ticket = state.enqueue(submission);
+        let after = state.counters;
         let idle = if state.queue.len() > previous {
             state.sleeping.iter_mut().find_map(Option::take)
         } else {
@@ -504,6 +533,7 @@ impl Broker {
         if let Some(waker) = idle {
             waker.wake();
         }
+        self.shared.record_local_reuse(before, after);
         ticket
     }
 
@@ -533,12 +563,14 @@ impl Broker {
             }
             let mut state = self.shared.state.lock().expect("broker state poisoned");
             let previous = state.queue.len();
+            let before = state.counters;
             results.extend(
                 prepared
                     .drain(..)
                     .map(|result| result.and_then(|submission| state.enqueue(submission))),
             );
             let added = state.queue.len() - previous;
+            let after = state.counters;
             idle.extend(
                 state
                     .sleeping
@@ -550,6 +582,7 @@ impl Broker {
             for waker in idle.drain(..) {
                 waker.wake();
             }
+            self.shared.record_local_reuse(before, after);
         }
         results
     }
@@ -682,6 +715,7 @@ async fn worker(shared: Arc<Shared>, slot: usize) {
                     &shared.io,
                     &shared.timer,
                     MAX_OUTPUT,
+                    shared.native_shell,
                     || {
                         shared
                             .state
@@ -689,6 +723,10 @@ async fn worker(shared: Arc<Shared>, slot: usize) {
                             .expect("broker state poisoned")
                             .counters
                             .started += 1;
+                        shared.record_local(crate::stats::Counters {
+                            started: 1,
+                            ..Default::default()
+                        });
                     },
                 )
                 .await
@@ -731,6 +769,12 @@ async fn worker(shared: Arc<Shared>, slot: usize) {
             state.waiters -= subscribers.len();
             subscribers
         };
+        if cached {
+            shared.record_local(crate::stats::Counters {
+                valkey_hits: 1,
+                ..Default::default()
+            });
+        }
         for Subscriber {
             sender,
             disposition,
@@ -760,7 +804,13 @@ impl Batch {
 
     pub(crate) fn new(shell: PathBuf) -> io::Result<Self> {
         let runtime = Executor::configured()?;
-        let broker = Broker::new(shell, runtime.io(), runtime.timer(), &runtime.spawner())?;
+        let broker = Broker::new(
+            shell,
+            runtime.io(),
+            runtime.timer(),
+            &runtime.spawner(),
+            StatsSource::Local,
+        )?;
         Ok(Self { runtime, broker })
     }
 

@@ -34,6 +34,7 @@ pub(super) fn serve(
         runtime.io(),
         timer.clone(),
         &runtime.spawner(),
+        crate::execution::StatsSource::Mcp,
     )?);
     let spawner = runtime.spawner();
     let limits = Arc::new(Limits::default());
@@ -646,7 +647,11 @@ pub(crate) fn runtime_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| {
             invalid("set XDG_RUNTIME_DIR to an absolute private directory or pass --unix PATH")
         })?;
-    check_private_directory(&root)?;
+    runtime_subdirectory(&root)
+}
+
+pub(crate) fn runtime_subdirectory(root: &Path) -> io::Result<PathBuf> {
+    check_private_directory(root)?;
     let directory = root.join("zrun");
     match std::fs::DirBuilder::new().mode(0o700).create(&directory) {
         Ok(()) => {}

@@ -1,15 +1,16 @@
 {
   "unavailable": "Zrun statistics unavailable",
-  "waiting": "Waiting for a stats-enabled local zrun MCP broker",
-  "summary": "%1 started · %2 duplicate runs avoided",
+  "summary": "%1 run · %2 duplicate runs avoided",
   "brokers": "%1 online",
-  "started": "Commands started",
+  "started": "Commands run",
   "avoided": "Duplicate runs avoided",
   "memory_hits": "Memory cache hits",
   "valkey_hits": "Valkey cache hits",
   "coalesced": "Requests merged in flight",
-  "scope": "Since broker startup",
-  "activity": "%1 active · %2 queued",
-  "reuseShare": "%1 of %2 handled requests reused work",
-  "noActivity": "No command activity yet"
+  "scope": "Local runtime directory",
+  "activity": "MCP: %1 active · %2 queued",
+  "reuseShare": "%1 of %2 operations reused work",
+  "noActivity": "No command activity yet",
+  "local_started": "CLI and shell",
+  "mcp_started": "MCP commands"
 }
