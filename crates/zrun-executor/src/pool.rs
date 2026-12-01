@@ -179,6 +179,25 @@ struct RegistryShard {
     state: Mutex<Active>,
     retired: Box<[RetiredLane]>,
     capacity: usize,
+    scheduler: Arc<ShardScheduler>,
+}
+
+struct ShardScheduler {
+    pool: Weak<SharedPool>,
+}
+
+impl Scheduler for ShardScheduler {
+    fn enqueue(&self, task: TaskRef) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.schedule(task, Arrival::Wake);
+        }
+    }
+
+    fn finished(&self, task: &Task) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.retire(task.id() as u8 as usize);
+        }
+    }
 }
 
 struct SharedPool {
@@ -312,7 +331,7 @@ impl SharedPool {
             } else {
                 Vec::new()
             };
-            let result = self.register(&mut active, &mut future);
+            let result = self.register(shard, &mut active, &mut future);
             drop(active);
             // A final TaskRef can run a user result destructor. Do not let
             // such a destructor reenter the registry while its shard is locked.
@@ -328,7 +347,8 @@ impl SharedPool {
     }
 
     fn register<F>(
-        self: &Arc<Self>,
+        &self,
+        shard: &RegistryShard,
         active: &mut Active,
         future: &mut Option<F>,
     ) -> Result<(TaskRef, JoinHandle<F::Output>), SpawnError>
@@ -342,7 +362,8 @@ impl SharedPool {
         active.next_id = id
             .checked_add(MAX_WORKERS as u64)
             .ok_or(SpawnError::IdExhausted)?;
-        let scheduler = Arc::downgrade(self);
+        let scheduler = Arc::downgrade(&shard.scheduler);
+        let scheduler: Weak<dyn Scheduler> = scheduler;
         let future = future.take().expect("admission consumes the future once");
         let (task, join) = Task::allocate(id, future, scheduler);
         task.set_registry_index(active.tasks.len());
@@ -943,35 +964,48 @@ impl Pool {
         let queues: Box<[_]> = (0..workers).map(|_| Worker::default()).collect();
         let clock_worker = queues[0].parker.clone();
         let shards = workers.min(max_tasks);
-        let active = (0..shards)
-            .map(|index| RegistryShard {
-                state: Mutex::new(Active {
-                    next_id: index as u64,
-                    admitted: 0,
-                    tasks: Vec::new(),
-                }),
-                retired: (0..=workers)
-                    .map(|_| RetiredLane {
-                        count: AtomicUsize::new(0),
-                    })
-                    .collect(),
-                capacity: max_tasks / shards + usize::from(index < max_tasks % shards),
+        let active: Vec<_> = (0..shards)
+            .map(|index| {
+                (
+                    Mutex::new(Active {
+                        next_id: index as u64,
+                        admitted: 0,
+                        tasks: Vec::new(),
+                    }),
+                    (0..=workers)
+                        .map(|_| RetiredLane {
+                            count: AtomicUsize::new(0),
+                        })
+                        .collect::<Box<[_]>>(),
+                    max_tasks / shards + usize::from(index < max_tasks % shards),
+                )
             })
             .collect();
         #[cfg(feature = "io")]
         let worker_driven_io = poller.is_some();
         #[cfg(not(feature = "io"))]
         let worker_driven_io = false;
-        let shared = Arc::new(SharedPool {
-            closed: AtomicBool::new(false),
-            worker_driven_io,
-            worker_state: WorkerState::default(),
-            route: AtomicUsize::new(0),
-            limit: max_tasks,
-            active,
-            workers: queues,
-            ready_mask: ReadyMask::new(),
-            clock: Driver::new(max_tasks, Arc::new(move || clock_worker.notify())),
+        let shared = Arc::new_cyclic(|pool| {
+            let active = active
+                .into_iter()
+                .map(|(state, retired, capacity)| RegistryShard {
+                    state,
+                    retired,
+                    capacity,
+                    scheduler: Arc::new(ShardScheduler { pool: pool.clone() }),
+                })
+                .collect();
+            SharedPool {
+                closed: AtomicBool::new(false),
+                worker_driven_io,
+                worker_state: WorkerState::default(),
+                route: AtomicUsize::new(0),
+                limit: max_tasks,
+                active,
+                workers: queues,
+                ready_mask: ReadyMask::new(),
+                clock: Driver::new(max_tasks, Arc::new(move || clock_worker.notify())),
+            }
         });
         let mut pool = Self {
             shared,
