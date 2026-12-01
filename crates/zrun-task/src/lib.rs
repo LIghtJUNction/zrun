@@ -7,13 +7,17 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, Weak};
+use std::ptr::{self, NonNull};
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+#[cfg(all(test, not(loom)))]
+use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 mod allocation;
@@ -26,6 +30,7 @@ use allocation::{JoinOwner, Operations, poll_waker};
 use references::References;
 use slot::{Claim, FutureSlot, Suspend};
 
+#[cfg(all(test, not(loom)))]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -86,10 +91,7 @@ impl<T> JoinHandle<T> {
     }
 
     pub fn is_finished(&self) -> bool {
-        matches!(
-            *lock(&self.result().state),
-            JoinState::Ready(_) | JoinState::Taken
-        )
+        self.result().is_finished()
     }
 
     fn result(&self) -> &JoinCell<T> {
@@ -105,75 +107,221 @@ impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Waker cloning and drops may call user code.
+        // Waker cloning may call user code, so keep it outside the join lock.
         let incoming = cx.waker().clone();
-        let old = {
-            let mut state = lock(&self.result().state);
-            match &mut *state {
-                JoinState::Ready(_) => {
-                    let JoinState::Ready(result) = std::mem::replace(&mut *state, JoinState::Taken)
-                    else {
-                        unreachable!("matched a ready join result");
-                    };
-                    return Poll::Ready(result);
-                }
-                JoinState::Waiting(waker) => {
-                    if waker.as_ref().is_some_and(|old| old.will_wake(&incoming)) {
-                        None
-                    } else {
-                        waker.replace(incoming)
-                    }
-                }
-                JoinState::Taken | JoinState::Detached => {
-                    panic!("join handle polled after completion")
-                }
+        match self.result().poll(incoming) {
+            JoinPoll::Pending(old) => {
+                drop(old);
+                Poll::Pending
             }
-        };
-        drop(old);
-        Poll::Pending
+            JoinPoll::Ready(result) => Poll::Ready(result),
+        }
     }
 }
 
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
-        let discarded = {
-            let mut state = lock(&self.result().state);
-            std::mem::replace(&mut *state, JoinState::Detached)
-        };
-        drop(discarded);
+        self.result().detach();
     }
 }
 
-enum JoinState<T> {
-    Waiting(Option<Waker>),
-    Ready(Result<T, JoinError>),
-    Taken,
-    Detached,
-}
+const JOIN_WAITING: u8 = 0;
+const JOIN_LOCKED: u8 = 1;
+const JOIN_READY: u8 = 2;
+const JOIN_TAKEN: u8 = 3;
+const JOIN_DETACHED: u8 = 4;
 
 struct JoinCell<T> {
-    state: Mutex<JoinState<T>>,
+    state: AtomicU8,
+    waker: UnsafeCell<Option<Waker>>,
+    result: UnsafeCell<MaybeUninit<Result<T, JoinError>>>,
+}
+
+// SAFETY: state publishes exclusive access to the waker and result; the
+// acquire/release transition pairs the lock owner with the next accessor.
+unsafe impl<T: Send> Sync for JoinCell<T> {}
+
+enum LockedJoin {
+    Waiting,
+    Ready,
+}
+
+struct JoinLock<'a, T> {
+    cell: &'a JoinCell<T>,
+    locked: LockedJoin,
+    next: u8,
+}
+
+impl<T> Drop for JoinLock<'_, T> {
+    fn drop(&mut self) {
+        self.cell.state.store(self.next, Ordering::Release);
+    }
 }
 
 impl<T> JoinCell<T> {
+    fn lock(&self) -> JoinLock<'_, T> {
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            match state {
+                JOIN_WAITING | JOIN_READY => {
+                    let target = if state == JOIN_WAITING {
+                        LockedJoin::Waiting
+                    } else {
+                        LockedJoin::Ready
+                    };
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            state,
+                            JOIN_LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        return JoinLock {
+                            cell: self,
+                            locked: target,
+                            next: state,
+                        };
+                    }
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_TAKEN | JOIN_DETACHED => panic!("join handle polled after completion"),
+                _ => unreachable!("invalid join state"),
+            }
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), JOIN_READY | JOIN_TAKEN)
+    }
+
     fn finish(&self, value: Result<T, JoinError>) {
         let mut value = Some(value);
-        let waker = {
-            let mut state = lock(&self.state);
-            if let JoinState::Waiting(slot) = &mut *state {
-                let waiter = slot.take();
-                *state = JoinState::Ready(value.take().expect("completion has one result"));
-                waiter
-            } else {
-                None
-            }
+        let Some(mut lock) = self.try_lock_completion() else {
+            return;
         };
+        // SAFETY: the atomic lock excludes the join reader and detach path.
+        unsafe { (*self.result.get()).write(value.take().expect("completion has one result")) };
+        // SAFETY: the same atomic lock owns the waker slot.
+        let waker = unsafe { &mut *self.waker.get() }.take();
+        lock.next = JOIN_READY;
+        drop(lock);
         if let Some(waker) = waker {
             waker.wake();
         }
         // Detached result values may execute user destructors.
         drop(value);
     }
+
+    fn try_lock_completion(&self) -> Option<JoinLock<'_, T>> {
+        loop {
+            let state = self.state.load(Ordering::Relaxed);
+            match state {
+                JOIN_WAITING => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            JOIN_WAITING,
+                            JOIN_LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        return Some(JoinLock {
+                            cell: self,
+                            locked: LockedJoin::Waiting,
+                            next: JOIN_WAITING,
+                        });
+                    }
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_DETACHED => return None,
+                JOIN_READY | JOIN_TAKEN => unreachable!("completion delivered twice"),
+                _ => unreachable!("invalid join state"),
+            }
+        }
+    }
+
+    fn poll(&self, incoming: Waker) -> JoinPoll<T> {
+        let mut lock = self.lock();
+        match lock.locked {
+            LockedJoin::Waiting => {
+                // SAFETY: the atomic lock grants exclusive access to the waker
+                // slot. The previous waker is dropped after releasing it.
+                let old = unsafe { &mut *self.waker.get() };
+                let old = if old
+                    .as_ref()
+                    .is_some_and(|current| current.will_wake(&incoming))
+                {
+                    None
+                } else {
+                    old.replace(incoming)
+                };
+                JoinPoll::Pending(old)
+            }
+            LockedJoin::Ready => {
+                // SAFETY: Ready published this initialized result and the lock
+                // transfers its unique read to this poll.
+                let result = unsafe { ptr::read(self.result.get()).assume_init() };
+                lock.next = JOIN_TAKEN;
+                JoinPoll::Ready(result)
+            }
+        }
+    }
+
+    fn detach(&self) {
+        let waiter;
+        let result;
+        let lock = loop {
+            let state = self.state.load(Ordering::Relaxed);
+            match state {
+                JOIN_WAITING | JOIN_READY => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            state,
+                            JOIN_LOCKED,
+                            Ordering::Acquire,
+                            Ordering::Relaxed,
+                        )
+                        .is_ok()
+                    {
+                        break JoinLock {
+                            cell: self,
+                            locked: if state == JOIN_WAITING {
+                                LockedJoin::Waiting
+                            } else {
+                                LockedJoin::Ready
+                            },
+                            next: JOIN_DETACHED,
+                        };
+                    }
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_TAKEN | JOIN_DETACHED => return,
+                _ => unreachable!("invalid join state"),
+            }
+        };
+        // SAFETY: the detach transition exclusively owns both slots.
+        waiter = unsafe { &mut *self.waker.get() }.take();
+        result = if matches!(lock.locked, LockedJoin::Ready) {
+            // SAFETY: Ready published this initialized result once.
+            Some(unsafe { ptr::read(self.result.get()).assume_init() })
+        } else {
+            None
+        };
+        drop(lock);
+        drop(waiter);
+        drop(result);
+    }
+}
+
+enum JoinPoll<T> {
+    Pending(Option<Waker>),
+    Ready(Result<T, JoinError>),
 }
 
 /// Internal executor integration. Implementations must not poll in enqueue.

@@ -7,13 +7,13 @@ use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::references::References;
 use crate::slot::FutureSlot;
-use crate::{JoinCell, JoinError, JoinHandle, JoinState, Scheduler, Task};
+use crate::{JOIN_WAITING, JoinCell, JoinError, JoinHandle, Scheduler, Task};
 
 // The raw bytes of an inline future remain reserved while stale wakers live.
 // Keep large and unusually aligned futures separately allocated so completion
@@ -127,7 +127,9 @@ where
         },
         future: UnsafeCell::new(MaybeUninit::new(future)),
         result: JoinCell {
-            state: Mutex::new(JoinState::Waiting(None)),
+            state: AtomicU8::new(JOIN_WAITING),
+            waker: UnsafeCell::new(None),
+            result: UnsafeCell::new(MaybeUninit::uninit()),
         },
     }));
     // SAFETY: Box::into_raw is non-null, and repr(C) puts the header first.

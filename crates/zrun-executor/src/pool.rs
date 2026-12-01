@@ -1,6 +1,6 @@
 //! Multi-worker execution built on the same task ownership protocol as P0.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
@@ -20,6 +20,7 @@ const LOCAL_BATCH: usize = 32;
 const SUBMISSION_CHUNK: usize = 8;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
+const RETIRE_BATCH: usize = 32;
 
 #[derive(Clone, Copy)]
 enum Search {
@@ -38,6 +39,14 @@ static NEXT_PRODUCER: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static PRODUCER_LANE: Cell<usize> = Cell::new(NEXT_PRODUCER.fetch_add(1, Ordering::Relaxed));
     static CURRENT_WORKER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static LOCAL_RETIREMENT: RefCell<Option<LocalRetirement>> = const { RefCell::new(None) };
+}
+
+struct LocalRetirement {
+    pool: usize,
+    lane: usize,
+    counts: Vec<usize>,
+    total: usize,
 }
 
 // Each worker writes its queue mutex and indices frequently. Keep neighboring
@@ -47,7 +56,7 @@ thread_local! {
 struct Worker {
     ready: Mutex<VecDeque<TaskRef>>,
     has_ready: AtomicBool,
-    buffered: AtomicUsize,
+    buffered: AtomicBool,
     retained: AtomicUsize,
     parker: Arc<Parker>,
 }
@@ -261,6 +270,49 @@ impl SharedPool {
             .map(|(_, worker)| worker)
     }
 
+    fn retire(&self, shard: usize) {
+        let identity = std::ptr::from_ref(self) as usize;
+        let retired = LOCAL_RETIREMENT.try_with(|cell| {
+            let mut state = cell.borrow_mut();
+            let local = state.as_mut()?;
+            if local.pool != identity {
+                return None;
+            }
+            local.counts[shard] += 1;
+            local.total += 1;
+            Some(local.total >= RETIRE_BATCH)
+        });
+        if retired == Ok(Some(true)) {
+            self.flush_retired();
+        } else if retired != Ok(Some(false)) {
+            self.active[shard].retired[self.workers.len()]
+                .count
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn flush_retired(&self) {
+        let identity = std::ptr::from_ref(self) as usize;
+        let _ = LOCAL_RETIREMENT.try_with(|cell| {
+            let mut state = cell.borrow_mut();
+            let Some(local) = state.as_mut() else {
+                return;
+            };
+            if local.pool != identity || local.total == 0 {
+                return;
+            }
+            for (index, count) in local.counts.iter_mut().enumerate() {
+                let count = std::mem::take(count);
+                if count != 0 {
+                    self.active[index].retired[local.lane]
+                        .count
+                        .fetch_add(count, Ordering::Release);
+                }
+            }
+            local.total = 0;
+        });
+    }
+
     fn next_task(
         &self,
         own: usize,
@@ -272,7 +324,9 @@ impl SharedPool {
         let worker = &self.workers[own];
         let mut pop_ready = || {
             if let Some(task) = local.pop_front() {
-                worker.buffered.store(local.len(), Ordering::Relaxed);
+                if local.is_empty() {
+                    worker.buffered.store(false, Ordering::Relaxed);
+                }
                 return Some(task);
             }
             let mut ready = lock(&worker.ready);
@@ -282,7 +336,7 @@ impl SharedPool {
             if self.worker_driven_io && task.is_some() && ready.is_empty() {
                 worker.has_ready.store(false, Ordering::Relaxed);
             }
-            worker.buffered.store(local.len(), Ordering::Relaxed);
+            worker.buffered.store(!local.is_empty(), Ordering::Relaxed);
             let handoff = !self.worker_driven_io && !ready.is_empty();
             drop(ready);
             if handoff {
@@ -401,6 +455,12 @@ impl SharedPool {
     ) {
         let identity = Arc::as_ptr(self) as usize;
         CURRENT_WORKER.set(Some((identity, own)));
+        LOCAL_RETIREMENT.set(Some(LocalRetirement {
+            pool: identity,
+            lane: own,
+            counts: vec![0; self.active.len()],
+            total: 0,
+        }));
         let worker = &self.workers[own];
         #[cfg(feature = "io")]
         let _driver = match &poller {
@@ -437,6 +497,7 @@ impl SharedPool {
                 match self.next_task(own, &mut local, &mut retained, &mut retained_turns, search) {
                     Some(task) => task,
                     None => {
+                        self.flush_retired();
                         worker.parker.parking.arm();
                         if self.closed.load(Ordering::Acquire) {
                             break;
@@ -486,7 +547,9 @@ impl SharedPool {
                 }
             });
         }
-        worker.buffered.store(0, Ordering::Relaxed);
+        self.flush_retired();
+        LOCAL_RETIREMENT.set(None);
+        worker.buffered.store(false, Ordering::Relaxed);
         worker.retained.store(0, Ordering::Relaxed);
     }
 }
@@ -518,7 +581,7 @@ impl SharedPool {
             }
             let was_empty = ready.is_empty();
             let owner_had_work = !was_empty
-                || worker.buffered.load(Ordering::Relaxed) != 0
+                || worker.buffered.load(Ordering::Relaxed)
                 || worker.retained.load(Ordering::Relaxed) != 0;
             ready.extend(tasks);
             if self.worker_driven_io && was_empty && !ready.is_empty() {
@@ -528,7 +591,7 @@ impl SharedPool {
             (
                 backlog,
                 backlog
-                    + worker.buffered.load(Ordering::Relaxed)
+                    + usize::from(worker.buffered.load(Ordering::Relaxed))
                     + worker.retained.load(Ordering::Relaxed),
                 owner_had_work,
             )
@@ -569,9 +632,7 @@ impl Scheduler for SharedPool {
     }
 
     fn finished(&self, task: &Task) {
-        let shard = &self.active[task.id() as u8 as usize];
-        let lane = self.local_worker().unwrap_or(self.workers.len());
-        shard.retired[lane].count.fetch_add(1, Ordering::Release);
+        self.retire(task.id() as u8 as usize);
     }
 }
 
@@ -785,7 +846,7 @@ impl Pool {
                 .iter()
                 .map(|worker| {
                     lock(&worker.ready).len()
-                        + worker.buffered.load(Ordering::Relaxed)
+                        + usize::from(worker.buffered.load(Ordering::Relaxed))
                         + worker.retained.load(Ordering::Relaxed)
                 })
                 .sum(),
