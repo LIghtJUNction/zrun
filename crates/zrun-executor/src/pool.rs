@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::thread::{self, JoinHandle as WorkerThread};
 
 use zrun_task::{JoinHandle, Scheduler, Task, TaskRef};
@@ -21,6 +21,7 @@ const STEAL_LIMIT: usize = 8;
 // shared runnable per peer before a poll that may block, then batch the rest.
 const LOCAL_BATCH: usize = 32;
 const SUBMISSION_CHUNK: usize = 8;
+const PUBLISH_PROBES: usize = 2;
 const PRODUCER_LANE_DEPTH: usize = 64;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
@@ -262,7 +263,12 @@ impl SharedPool {
         let backlog = self.publish(task, owner, caller.is_some(), Arrival::Spawn);
         // Once the owner has a full steal batch waiting, let this producer
         // try another queue. No extra queue lock or depth counter is needed.
-        if backlog > PRODUCER_LANE_DEPTH && caller.is_none() && !self.worker_driven_io {
+        let lane_depth = if self.workers.len() <= 8 {
+            PRODUCER_LANE_DEPTH
+        } else {
+            PRODUCER_LANE_DEPTH * 64
+        };
+        if backlog > lane_depth && caller.is_none() && !self.worker_driven_io {
             let _ = PRODUCER_LANE.try_with(|lane| lane.set(owner + 1));
         }
         Ok(join)
@@ -778,13 +784,24 @@ impl SharedPool {
     fn publish_tasks(
         &self,
         tasks: impl IntoIterator<Item = TaskRef>,
-        owner: usize,
+        mut owner: usize,
         local: bool,
         arrival: Arrival,
     ) -> usize {
+        let probe = self.workers.len() <= 8 && !local && matches!(arrival, Arrival::Spawn);
+        let mut ready = if probe {
+            match self.try_publish_queue(owner) {
+                Some((actual, ready)) => {
+                    owner = actual;
+                    ready
+                }
+                None => lock(&self.workers[owner].ready),
+            }
+        } else {
+            lock(&self.workers[owner].ready)
+        };
         let worker = &self.workers[owner];
         let (visible_backlog, owner_had_work) = {
-            let mut ready = lock(&worker.ready);
             if self.closed.load(Ordering::Acquire) {
                 return 0;
             }
@@ -815,6 +832,21 @@ impl SharedPool {
         }
         self.wake_one(owner, !local && matches!(arrival, Arrival::Wake));
         visible_backlog
+    }
+
+    fn try_publish_queue(
+        &self,
+        preferred: usize,
+    ) -> Option<(usize, MutexGuard<'_, VecDeque<TaskRef>>)> {
+        for offset in 0..self.workers.len().min(PUBLISH_PROBES) {
+            let owner = (preferred + offset) % self.workers.len();
+            match self.workers[owner].ready.try_lock() {
+                Ok(ready) => return Some((owner, ready)),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(error)) => return Some((owner, error.into_inner())),
+            }
+        }
+        None
     }
 
     fn notify_peer(&self, owner: usize) {
