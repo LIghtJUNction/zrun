@@ -607,16 +607,20 @@ impl SharedPool {
                 }
             }
             let Some(task) = task else { continue };
-            task.run_owned(INLINE_REPOLLS, |task| {
-                // Only continuations may be retained. Fresh arrivals keep a
-                // turn after each bounded set of local polls.
-                if retained.len() < RETAINED_LIMIT {
-                    retained.push_back(task);
-                    worker.retained.store(retained.len(), Ordering::Relaxed);
-                } else {
-                    self.publish(task, own, true, Arrival::Wake);
-                }
-            });
+            task.run_owned_with(
+                INLINE_REPOLLS,
+                |task| {
+                    // Only continuations may be retained. Fresh arrivals keep a
+                    // turn after each bounded set of local polls.
+                    if retained.len() < RETAINED_LIMIT {
+                        retained.push_back(task);
+                        worker.retained.store(retained.len(), Ordering::Relaxed);
+                    } else {
+                        self.publish(task, own, true, Arrival::Wake);
+                    }
+                },
+                |task| Scheduler::finished(self.as_ref(), task),
+            );
             recently_ran = true;
         }
         self.flush_retired();
