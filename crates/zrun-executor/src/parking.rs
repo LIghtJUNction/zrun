@@ -30,9 +30,11 @@ impl WorkerState {
         self.value.fetch_add(SEARCH_UNIT, Ordering::SeqCst) & WORKER_MASK == 0
     }
 
-    pub(super) fn leave_search(&self) {
+    /// Stop searching and report whether this was the final active searcher.
+    pub(super) fn leave_search(&self) -> bool {
         let state = self.value.fetch_sub(SEARCH_UNIT, Ordering::SeqCst);
         debug_assert_ne!(state & WORKER_MASK, 0);
+        state & WORKER_MASK == SEARCH_UNIT
     }
 
     /// Publish the transition from search to park as one atomic operation.

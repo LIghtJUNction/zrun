@@ -484,8 +484,6 @@ impl SharedPool {
         let mut retained = VecDeque::new();
         let mut retained_turns = RETAINED_TURNS;
         let mut recently_ran = false;
-        let mut searching = false;
-        let mut primary_searcher = false;
         while !self.closed.load(Ordering::Acquire) {
             // The first worker owns timer turns. Other workers can register
             // timers concurrently and notify that worker's parker.
@@ -507,10 +505,11 @@ impl SharedPool {
                 self.next_task(own, &mut local, &mut retained, &mut retained_turns, search);
             if task.is_none() {
                 self.flush_retired();
-                if !searching {
-                    primary_searcher = self.worker_state.enter_search();
-                    searching = true;
-                }
+                // Arm before spinning so a queue-specific wake can deliver
+                // directly instead of relying on the single searcher to find
+                // and relay it.
+                worker.parker.parking.arm();
+                let primary_searcher = self.worker_state.enter_search();
                 if recently_ran && primary_searcher {
                     for _ in 0..IDLE_SPINS {
                         if self.has_visible_work(own) {
@@ -542,6 +541,8 @@ impl SharedPool {
                     }
                 }
                 if task.is_none() {
+                    // A notification may have consumed the spin arm. Re-arm
+                    // before the queue check that precedes parking.
                     worker.parker.parking.arm();
                     if self.closed.load(Ordering::Acquire) {
                         worker.parker.parking.disarm();
@@ -557,11 +558,13 @@ impl SharedPool {
                     );
                 }
                 if task.is_some() {
+                    let last_searcher = self.worker_state.leave_search();
                     worker.parker.parking.disarm();
+                    if last_searcher && self.has_surplus_work(&local, &retained, own) {
+                        self.notify_peer(own);
+                    }
                 } else {
                     self.worker_state.prepare_park();
-                    searching = false;
-                    primary_searcher = false;
                     task = self.next_task(
                         own,
                         &mut local,
@@ -672,7 +675,11 @@ impl SharedPool {
             return visible_backlog;
         }
         if !local || matches!(arrival, Arrival::Spawn) || backlog > 1 || !self.worker_driven_io {
-            self.wake_one(owner, !local && matches!(arrival, Arrival::Wake));
+            self.wake_one(
+                owner,
+                !local && matches!(arrival, Arrival::Wake),
+                backlog > 1,
+            );
         }
         visible_backlog
     }
@@ -681,6 +688,25 @@ impl SharedPool {
         if self.worker_state.has_parked() {
             self.wake_parked_peer(owner, false);
         }
+    }
+
+    fn has_surplus_work(
+        &self,
+        local: &VecDeque<TaskRef>,
+        retained: &VecDeque<TaskRef>,
+        own: usize,
+    ) -> bool {
+        !local.is_empty()
+            || !retained.is_empty()
+            || self.workers.iter().enumerate().any(|(index, peer)| {
+                if index == own {
+                    peer.has_ready.load(Ordering::Acquire)
+                } else {
+                    peer.has_ready.load(Ordering::Acquire)
+                        || peer.buffered.load(Ordering::Acquire)
+                        || peer.retained.load(Ordering::Acquire) != 0
+                }
+            })
     }
 
     fn has_visible_work(&self, own: usize) -> bool {
@@ -695,8 +721,12 @@ impl SharedPool {
                 .any(|(index, peer)| index != own && peer.has_ready.load(Ordering::Acquire))
     }
 
-    fn wake_one(&self, owner: usize, direct_owner: bool) {
+    fn wake_one(&self, owner: usize, direct_owner: bool, surplus: bool) {
         if direct_owner && self.workers[owner].parker.notify_waiter() {
+            return;
+        }
+        if direct_owner && surplus {
+            self.wake_parked_peer(owner, true);
             return;
         }
         if self.worker_state.request_wake() {
@@ -1018,7 +1048,11 @@ impl PoolSpawner {
 
 #[cfg(test)]
 mod tests {
-    use std::future::pending;
+    use std::future::{pending, poll_fn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::task::Poll;
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use super::Pool;
@@ -1055,6 +1089,46 @@ mod tests {
         for handle in handles {
             assert!(pool.block_on(handle).unwrap_err().is_shutdown());
         }
+        assert_eq!(pool.stats().active_tasks, 0);
+    }
+
+    #[test]
+    fn repeated_external_wake_reaches_idle_pool_promptly() {
+        let mut pool = Pool::new(4).unwrap();
+        let mut worst = Duration::ZERO;
+
+        for _ in 0..2_000 {
+            thread::sleep(Duration::from_millis(1));
+            let ready = Arc::new(AtomicBool::new(false));
+            let task_ready = ready.clone();
+            let (registered, registration) = mpsc::channel();
+            let (completed, completion) = mpsc::channel();
+            pool.spawn(async move {
+                poll_fn(|cx| {
+                    if task_ready.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        registered.send(cx.waker().clone()).unwrap();
+                        Poll::Pending
+                    }
+                })
+                .await;
+                completed.send(()).unwrap();
+            })
+            .unwrap();
+
+            let waker = registration
+                .recv_timeout(Duration::from_millis(20))
+                .unwrap();
+            let started = Instant::now();
+            ready.store(true, Ordering::Release);
+            waker.wake();
+            completion.recv_timeout(Duration::from_millis(20)).unwrap();
+            worst = worst.max(started.elapsed());
+        }
+
+        assert!(worst < Duration::from_millis(20));
+        pool.shutdown();
         assert_eq!(pool.stats().active_tasks, 0);
     }
 }
