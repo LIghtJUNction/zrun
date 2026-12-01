@@ -13,7 +13,7 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use crate::references::References;
 use crate::slot::FutureSlot;
-use crate::{JOIN_WAITING, JoinCell, JoinError, JoinHandle, Scheduler, Task};
+use crate::{JOIN_EMPTY, JoinCell, JoinError, JoinHandle, Scheduler, Task};
 
 // The raw bytes of an inline future remain reserved while stale wakers live.
 // Keep large and unusually aligned futures separately allocated so completion
@@ -23,8 +23,8 @@ const INLINE_FUTURE_BYTES: usize = 128;
 #[repr(C)]
 struct Allocation<F: Future> {
     header: Task,
-    future: UnsafeCell<MaybeUninit<F>>,
     result: JoinCell<F::Output>,
+    future: UnsafeCell<MaybeUninit<F>>,
 }
 
 pub(super) struct Operations {
@@ -125,12 +125,12 @@ where
             references: References::new(),
             operations: &Allocation::<F>::OPERATIONS,
         },
-        future: UnsafeCell::new(MaybeUninit::new(future)),
         result: JoinCell {
-            state: AtomicU8::new(JOIN_WAITING),
+            state: AtomicU8::new(JOIN_EMPTY),
             waker: UnsafeCell::new(None),
             result: UnsafeCell::new(MaybeUninit::uninit()),
         },
+        future: UnsafeCell::new(MaybeUninit::new(future)),
     }));
     // SAFETY: Box::into_raw is non-null, and repr(C) puts the header first.
     // Project both pointers directly from the allocation pointer. Keep its
@@ -152,13 +152,13 @@ where
 
 /// One execution reference held by a runnable, registry entry or waker.
 #[doc(hidden)]
-pub struct TaskRef(NonNull<Task>);
+pub struct TaskRef(pub(super) NonNull<Task>);
 
 // SAFETY: allocation construction checks F and its output are Send. The
-// schedule grants exclusive access to F, the result uses a mutex, and the
+// schedule grants exclusive access to F, the result is atomically published, and the
 // remaining shared fields are immutable or atomic. A TaskRef anchors them.
 unsafe impl Send for TaskRef {}
-// SAFETY: shared references use the same atomic scheduling and mutex rules.
+// SAFETY: shared references use the same atomic scheduling and join rules.
 unsafe impl Sync for TaskRef {}
 
 impl TaskRef {
@@ -295,14 +295,17 @@ unsafe fn raw_clone(data: *const ()) -> RawWaker {
     RawWaker::new(data, &WAKER)
 }
 
+#[inline(always)]
 unsafe fn raw_wake(data: *const ()) {
     // SAFETY: wake consumes the incoming count through TaskRef's destructor.
     unsafe { raw_task(data) }.schedule();
 }
 
+#[inline(always)]
 unsafe fn raw_wake_by_ref(data: *const ()) {
-    // SAFETY: borrow the live count and leave it intact even on unwind.
-    ManuallyDrop::new(unsafe { raw_task(data) }).schedule();
+    // SAFETY: every callback receives a Task at its allocation's stable
+    // address with a live execution reference. Scheduling borrows that count.
+    unsafe { &*data.cast::<Task>() }.schedule();
 }
 
 unsafe fn raw_drop(data: *const ()) {

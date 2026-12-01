@@ -57,11 +57,13 @@ pub(super) enum Pending {
 pub(super) struct ScheduleState(AtomicU8);
 
 impl ScheduleState {
+    #[inline]
     pub(super) fn new() -> Self {
         Self(AtomicU8::new(NOTIFIED))
     }
 
     /// Only a wake observing idle owns publication of a new runnable.
+    #[inline(always)]
     pub(super) fn wake(&self) -> bool {
         // Even a repeated notification publishes the caller's preceding work.
         // Setting NOTIFIED after completion leaves the terminal bit intact.
@@ -82,7 +84,16 @@ impl ScheduleState {
         })
     }
 
+    #[inline(always)]
     pub(super) fn begin(&self) -> Begin {
+        match self
+            .0
+            .compare_exchange(NOTIFIED, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Begin::Poll,
+            Err(observed) if observed & PHASE != NOTIFIED => return Begin::Skip,
+            Err(_) => {}
+        }
         self.transition(|bits| {
             if bits & PHASE != NOTIFIED {
                 (bits, Begin::Skip)
@@ -95,6 +106,7 @@ impl ScheduleState {
     }
 
     /// Consume a notification and grant another poll while retaining ownership.
+    #[inline(always)]
     pub(super) fn try_repoll(&self) -> bool {
         self.0
             .compare_exchange(
@@ -107,7 +119,27 @@ impl ScheduleState {
     }
 
     /// Release the poll reservation after the future was restored to its slot.
+    #[inline(always)]
     pub(super) fn pending(&self) -> Pending {
+        if self
+            .0
+            .compare_exchange(RUNNING, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Pending::Idle;
+        }
+        if self
+            .0
+            .compare_exchange(
+                RUNNING | NOTIFIED,
+                NOTIFIED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Pending::Requeue;
+        }
         self.transition(|bits| {
             debug_assert_ne!(bits & RUNNING, 0);
             if let Some(cancel) = CancelReason::from_bits(bits) {
@@ -138,11 +170,13 @@ impl ScheduleState {
         })
     }
 
+    #[inline(always)]
     pub(super) fn complete(&self) {
         // Only the poll owner can publish Ready or a panic.
         self.0.store(COMPLETE, Ordering::Release);
     }
 
+    #[inline(always)]
     pub(super) fn is_complete(&self) -> bool {
         self.0.load(Ordering::Acquire) & COMPLETE != 0
     }
