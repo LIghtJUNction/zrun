@@ -519,9 +519,7 @@ impl SharedPool {
                         Err(TryLockError::WouldBlock) => return None,
                         Err(TryLockError::Poisoned(error)) => error.into_inner(),
                     };
-                    let Some(first) = victim.pop_back() else {
-                        return None;
-                    };
+                    let first = victim.pop_back()?;
                     let keep = victim.len() / 2;
                     for entry in &mut batch[..keep.min(STEAL_LIMIT)] {
                         *entry = victim.pop_back();
