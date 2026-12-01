@@ -28,7 +28,21 @@ pub(super) struct WorkerState {
 
 impl WorkerState {
     pub(super) fn enter_search(&self) -> bool {
-        self.value.fetch_add(SEARCH_UNIT, Ordering::SeqCst) & WORKER_MASK == 0
+        let mut state = self.value.load(Ordering::SeqCst);
+        loop {
+            if state & WORKER_MASK != 0 {
+                return false;
+            }
+            match self.value.compare_exchange_weak(
+                state,
+                state + SEARCH_UNIT,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(current) => state = current,
+            }
+        }
     }
 
     /// Stop searching and report whether this was the final active searcher.
@@ -54,14 +68,13 @@ impl WorkerState {
         }
     }
 
+    pub(super) fn enter_park(&self) {
+        self.value.fetch_add(PARKED_UNIT, Ordering::SeqCst);
+    }
+
     pub(super) fn leave_park(&self) {
         let parked = self.value.fetch_sub(PARKED_UNIT, Ordering::SeqCst);
         debug_assert_ne!((parked / PARKED_UNIT) & WORKER_MASK, 0);
-    }
-
-    pub(super) fn has_parked(&self) -> bool {
-        let state = self.value.load(Ordering::SeqCst);
-        (state / PARKED_UNIT) & WORKER_MASK != 0
     }
 
     /// Coalesce a notification behind an active search. Otherwise tell the
@@ -210,6 +223,19 @@ mod tests {
             if !parked {
                 flag.disarm();
             }
+        });
+    }
+
+    #[test]
+    fn model_only_one_worker_enters_search() {
+        loom::model(|| {
+            let state = Arc::new(WorkerState::default());
+            let first = state.clone();
+            let second = state.clone();
+            let a = thread::spawn(move || usize::from(first.enter_search()));
+            let b = thread::spawn(move || usize::from(second.enter_search()));
+            assert_eq!(a.join().unwrap() + b.join().unwrap(), 1);
+            assert!(state.leave_search());
         });
     }
 

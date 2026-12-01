@@ -26,12 +26,13 @@ const PRODUCER_LANE_DEPTH: usize = 64;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
 const RETIRE_BATCH: usize = 32;
-const IDLE_SPINS: usize = 512;
-const IDLE_YIELDS: usize = 2;
+const IDLE_SPINS: usize = 128;
+const IDLE_YIELDS: usize = 1;
 
 #[derive(Clone, Copy)]
 enum Search {
     Local,
+    LocalBeforePark,
     Opportunistic,
     BeforePark,
 }
@@ -463,7 +464,7 @@ impl SharedPool {
                 }
                 return Some(task);
             }
-            let order = if matches!(search, Search::BeforePark) {
+            let order = if matches!(search, Search::LocalBeforePark | Search::BeforePark) {
                 Ordering::SeqCst
             } else {
                 Ordering::Acquire
@@ -502,19 +503,19 @@ impl SharedPool {
             return Some(task);
         }
         *retained_turns = RETAINED_TURNS;
-        pop_ready().or_else(pop_retained).or_else(|| match search {
-            Search::Local => None,
-            Search::Opportunistic | Search::BeforePark => self.steal(own, search),
+        let task = pop_ready().or_else(pop_retained);
+        task.or_else(|| match search {
+            Search::Local | Search::LocalBeforePark => None,
+            Search::Opportunistic | Search::BeforePark => self.steal(own, local, search),
         })
     }
 
-    fn steal(&self, own: usize, search: Search) -> Option<TaskRef> {
+    fn steal(&self, own: usize, local: &mut VecDeque<TaskRef>, search: Search) -> Option<TaskRef> {
         let order = if matches!(search, Search::BeforePark) {
             Ordering::SeqCst
         } else {
             Ordering::Acquire
         };
-        let mut batch = std::array::from_fn::<_, STEAL_LIMIT, _>(|_| None);
         self.ready_mask
             .steal_from(own, self.workers.len(), order, |peer_index| {
                 let peer = &self.workers[peer_index];
@@ -534,9 +535,10 @@ impl SharedPool {
                         Err(TryLockError::Poisoned(error)) => error.into_inner(),
                     };
                     let first = victim.pop_back()?;
-                    let keep = victim.len() / 2;
-                    for entry in &mut batch[..keep.min(STEAL_LIMIT)] {
-                        *entry = victim.pop_back();
+                    let reserve = self.workers.len().saturating_sub(1);
+                    let take = victim.len().saturating_sub(reserve).min(STEAL_LIMIT - 1);
+                    for _ in 0..take {
+                        local.push_back(victim.pop_back().expect("steal bounds victim length"));
                     }
                     if victim.is_empty() {
                         self.ready_mask.clear(peer_index);
@@ -546,21 +548,9 @@ impl SharedPool {
                 if more && !self.worker_driven_io {
                     self.notify_peer(own);
                 }
-                // Keep the rest of the bounded steal visible to other workers.
-                // Publishing it separately also avoids holding two queue locks.
-                if batch[0].is_some() && !self.closed.load(Ordering::Acquire) {
-                    let worker = &self.workers[own];
-                    let mut local = lock(&worker.ready);
-                    if !self.closed.load(Ordering::Acquire) {
-                        let was_empty = local.is_empty();
-                        local.extend(std::mem::take(&mut batch).into_iter().flatten().rev());
-                        if was_empty {
-                            self.ready_mask.set(own);
-                        }
-                        drop(local);
-                        self.notify_peer(own);
-                    }
-                }
+                self.workers[own]
+                    .buffered
+                    .store(!local.is_empty(), Ordering::Relaxed);
                 Some(first)
             })
     }
@@ -596,7 +586,6 @@ impl SharedPool {
     fn work(
         self: &Arc<Self>,
         own: usize,
-        search: Search,
         #[cfg(feature = "io")] mut poller: Option<zrun_io::Poller>,
     ) {
         let identity = Arc::as_ptr(self) as usize;
@@ -639,8 +628,13 @@ impl SharedPool {
                 }
                 io_budget -= 1;
             }
-            let mut task =
-                self.next_task(own, &mut local, &mut retained, &mut retained_turns, search);
+            let mut task = self.next_task(
+                own,
+                &mut local,
+                &mut retained,
+                &mut retained_turns,
+                Search::Local,
+            );
             if task.is_none() {
                 self.flush_retired();
                 // Arm before spinning so a queue-specific wake can deliver
@@ -648,6 +642,11 @@ impl SharedPool {
                 // and relay it.
                 worker.parker.parking.arm();
                 let primary_searcher = self.worker_state.enter_search();
+                let search = if primary_searcher {
+                    Search::Opportunistic
+                } else {
+                    Search::Local
+                };
                 if recently_ran && primary_searcher {
                     for _ in 0..IDLE_SPINS {
                         if self.has_visible_work(own) {
@@ -656,7 +655,7 @@ impl SharedPool {
                                 &mut local,
                                 &mut retained,
                                 &mut retained_turns,
-                                Search::Opportunistic,
+                                search,
                             );
                             if task.is_some() {
                                 break;
@@ -674,7 +673,7 @@ impl SharedPool {
                             &mut local,
                             &mut retained,
                             &mut retained_turns,
-                            Search::Opportunistic,
+                            search,
                         );
                     }
                 }
@@ -684,7 +683,9 @@ impl SharedPool {
                     worker.parker.parking.arm();
                     if self.closed.load(Ordering::Acquire) {
                         worker.parker.parking.disarm();
-                        self.worker_state.leave_search();
+                        if primary_searcher {
+                            self.worker_state.leave_search();
+                        }
                         break;
                     }
                     task = self.next_task(
@@ -692,24 +693,36 @@ impl SharedPool {
                         &mut local,
                         &mut retained,
                         &mut retained_turns,
-                        Search::Opportunistic,
+                        if primary_searcher {
+                            Search::Opportunistic
+                        } else {
+                            Search::Local
+                        },
                     );
                 }
                 if task.is_some() {
-                    let last_searcher = self.worker_state.leave_search();
+                    let last_searcher = primary_searcher && self.worker_state.leave_search();
                     worker.parker.parking.disarm();
                     if last_searcher && self.has_surplus_work(&local, &retained, own) {
                         self.notify_peer(own);
                     }
                 } else {
-                    self.worker_state.prepare_park();
+                    if primary_searcher {
+                        self.worker_state.prepare_park();
+                    } else {
+                        self.worker_state.enter_park();
+                    }
                     std::sync::atomic::fence(Ordering::SeqCst);
                     task = self.next_task(
                         own,
                         &mut local,
                         &mut retained,
                         &mut retained_turns,
-                        Search::BeforePark,
+                        if primary_searcher {
+                            Search::BeforePark
+                        } else {
+                            Search::LocalBeforePark
+                        },
                     );
                     if task.is_some() {
                         self.worker_state.leave_park();
@@ -850,9 +863,7 @@ impl SharedPool {
     }
 
     fn notify_peer(&self, owner: usize) {
-        if self.worker_state.has_parked() {
-            self.wake_parked_peer(owner, false);
-        }
+        self.wake_parked_peer(owner, false);
     }
 
     fn has_surplus_work(
@@ -1062,11 +1073,6 @@ impl Pool {
                 .spawn(move || {
                     shared.work(
                         index,
-                        if !worker_driven_io || index == 0 {
-                            Search::Opportunistic
-                        } else {
-                            Search::Local
-                        },
                         #[cfg(feature = "io")]
                         worker_poller,
                     );
