@@ -18,6 +18,7 @@ use crate::{
 
 const MAX_WORKERS: usize = 256;
 const STEAL_LIMIT: usize = 8;
+const LOCAL_BATCH: usize = 32;
 const SUBMISSION_CHUNK: usize = 8;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
@@ -48,6 +49,7 @@ thread_local! {
 struct Worker {
     ready: Mutex<VecDeque<TaskRef>>,
     has_ready: AtomicBool,
+    buffered: AtomicUsize,
     retained: AtomicUsize,
     parker: Arc<Parker>,
 }
@@ -233,17 +235,25 @@ impl SharedPool {
     fn next_task(
         &self,
         own: usize,
+        local: &mut VecDeque<TaskRef>,
         retained: &mut VecDeque<TaskRef>,
         retained_turns: &mut usize,
         search: Search,
     ) -> Option<TaskRef> {
         let worker = &self.workers[own];
-        let pop_ready = || {
+        let mut pop_ready = || {
+            if let Some(task) = local.pop_front() {
+                worker.buffered.store(local.len(), Ordering::Relaxed);
+                return Some(task);
+            }
             let mut ready = lock(&worker.ready);
-            let task = ready.pop_front();
+            let take = ready.len().min(LOCAL_BATCH);
+            local.extend(ready.drain(..take));
+            let task = local.pop_front();
             if self.worker_driven_io && task.is_some() && ready.is_empty() {
                 worker.has_ready.store(false, Ordering::Relaxed);
             }
+            worker.buffered.store(local.len(), Ordering::Relaxed);
             let handoff = !self.worker_driven_io && !ready.is_empty();
             drop(ready);
             if handoff {
@@ -308,8 +318,8 @@ impl SharedPool {
             if more && !self.worker_driven_io {
                 self.notify_peer(own);
             }
-            // Never hold both worker queue locks. Running the front item
-            // before publishing another batch avoids a zero-progress steal.
+            // Keep the rest of the bounded steal visible to other workers.
+            // Publishing it separately also avoids holding two queue locks.
             if batch[0].is_some() && !self.closed.load(Ordering::Acquire) {
                 let worker = &self.workers[own];
                 let mut local = lock(&worker.ready);
@@ -374,6 +384,7 @@ impl SharedPool {
         let _driver = worker.parker.register();
         #[cfg(feature = "io")]
         let mut io_budget = 32;
+        let mut local = VecDeque::new();
         let mut retained = VecDeque::new();
         let mut retained_turns = RETAINED_TURNS;
         while !self.closed.load(Ordering::Acquire) {
@@ -393,42 +404,48 @@ impl SharedPool {
                 }
                 io_budget -= 1;
             }
-            let task = match self.next_task(own, &mut retained, &mut retained_turns, search) {
-                Some(task) => task,
-                None => {
-                    worker.parker.parking.arm();
-                    if self.closed.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let task =
-                        self.next_task(own, &mut retained, &mut retained_turns, Search::BeforePark);
-                    if task.is_none() {
-                        #[cfg(feature = "io")]
-                        if let Some(poller) = &mut poller {
-                            let result = poller.poll(self.clock.next_timeout());
-                            worker.parker.parking.disarm();
-                            if result.is_err() {
-                                self.close();
-                                break;
-                            }
-                            io_budget = 32;
-                            continue;
+            let task =
+                match self.next_task(own, &mut local, &mut retained, &mut retained_turns, search) {
+                    Some(task) => task,
+                    None => {
+                        worker.parker.parking.arm();
+                        if self.closed.load(Ordering::Acquire) {
+                            break;
                         }
-                        if own == 0 {
-                            match self.clock.next_timeout() {
-                                Some(timeout) if timeout.is_zero() => {}
-                                Some(timeout) => thread::park_timeout(timeout),
-                                None => thread::park(),
+                        let task = self.next_task(
+                            own,
+                            &mut local,
+                            &mut retained,
+                            &mut retained_turns,
+                            Search::BeforePark,
+                        );
+                        if task.is_none() {
+                            #[cfg(feature = "io")]
+                            if let Some(poller) = &mut poller {
+                                let result = poller.poll(self.clock.next_timeout());
+                                worker.parker.parking.disarm();
+                                if result.is_err() {
+                                    self.close();
+                                    break;
+                                }
+                                io_budget = 32;
+                                continue;
                             }
-                        } else {
-                            thread::park();
+                            if own == 0 {
+                                match self.clock.next_timeout() {
+                                    Some(timeout) if timeout.is_zero() => {}
+                                    Some(timeout) => thread::park_timeout(timeout),
+                                    None => thread::park(),
+                                }
+                            } else {
+                                thread::park();
+                            }
                         }
+                        worker.parker.parking.disarm();
+                        let Some(task) = task else { continue };
+                        task
                     }
-                    worker.parker.parking.disarm();
-                    let Some(task) = task else { continue };
-                    task
-                }
-            };
+                };
             task.run_owned(INLINE_REPOLLS, |task| {
                 // Only continuations may be retained. Fresh arrivals keep a
                 // turn after each bounded set of local polls.
@@ -440,6 +457,7 @@ impl SharedPool {
                 }
             });
         }
+        worker.buffered.store(0, Ordering::Relaxed);
         worker.retained.store(0, Ordering::Relaxed);
     }
 }
@@ -464,23 +482,33 @@ impl SharedPool {
         arrival: Arrival,
     ) -> usize {
         let worker = &self.workers[owner];
-        let (backlog, was_empty) = {
+        let (backlog, visible_backlog, owner_had_work) = {
             let mut ready = lock(&worker.ready);
             if self.closed.load(Ordering::Acquire) {
                 return 0;
             }
             let was_empty = ready.is_empty();
+            let owner_had_work = !was_empty
+                || worker.buffered.load(Ordering::Relaxed) != 0
+                || worker.retained.load(Ordering::Relaxed) != 0;
             ready.extend(tasks);
             if self.worker_driven_io && was_empty && !ready.is_empty() {
                 worker.has_ready.store(true, Ordering::Relaxed);
             }
-            (ready.len(), was_empty)
+            let backlog = ready.len();
+            (
+                backlog,
+                backlog
+                    + worker.buffered.load(Ordering::Relaxed)
+                    + worker.retained.load(Ordering::Relaxed),
+                owner_had_work,
+            )
         };
         // When a compute queue already has runnable work, the previous
         // publication or a consumer owns its wake. A consumer passes that
         // notification on before entering a potentially blocking poll.
-        if !local && !self.worker_driven_io && !was_empty && matches!(arrival, Arrival::Spawn) {
-            return backlog;
+        if !local && !self.worker_driven_io && owner_had_work && matches!(arrival, Arrival::Spawn) {
+            return visible_backlog;
         }
         let woke_owner = !local && worker.parker.notify_waiter();
         if !woke_owner
@@ -490,7 +518,7 @@ impl SharedPool {
         {
             self.notify_peer(owner);
         }
-        backlog
+        visible_backlog
     }
 
     fn notify_peer(&self, owner: usize) {
@@ -712,7 +740,11 @@ impl Pool {
                 .shared
                 .workers
                 .iter()
-                .map(|worker| lock(&worker.ready).len() + worker.retained.load(Ordering::Relaxed))
+                .map(|worker| {
+                    lock(&worker.ready).len()
+                        + worker.buffered.load(Ordering::Relaxed)
+                        + worker.retained.load(Ordering::Relaxed)
+                })
                 .sum(),
             timer_entries: self.shared.clock.len(),
         }
