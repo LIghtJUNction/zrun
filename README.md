@@ -4,7 +4,7 @@ zrun 提供独立的 Rust 异步运行时和面向 AI agent 的 Linux 命令执�
 
 运行时的长期目标是成为 Tokio 的替代选项。当前核心提供 **P0 单线程调度器、任务生命周期、定时器和结果通道**，另外通过 `io` feature 提供异步 TCP、Unix socket 和 Unix 文件描述符。单线程可以用 `Runtime::block_on_with_io` 同时推进任务、定时器和 I/O。Tokio 位于独立比较程序，多线程候选 `Pool` 与性能门槛见[阶段计划](docs/plan.md)。
 
-**0.1.0-p0.15** 是 P0 预览版。Linux 四 worker、10 万任务下，本版普通 spawn/join 吞吐为原主线的 2.31 倍、自唤醒吞吐为 5.21 倍，分别达到同机 Tokio 的 0.28 倍和 0.59 倍。16 worker 竞争提交的首次执行 P99 出现回退。完整条件见[本版 Tokio 对照](docs/measurements/p0.15-tokio-matrix.md)和[发行说明](docs/releases/0.1.0-p0.15.md)。
+**0.1.0-p0.16** 是 P0 预览版。Linux 1 / 2 / 4 / 8 / 16 worker、10 万任务的 12 轮配对试验中，本版 `spawn_join` 吞吐达到同机 Tokio 1.54.1 的 1.15×–1.77×，`yield` 自唤醒吞吐达到 1.08×–4.45×，挂起任务内存为 0.57×–0.61×。单 worker 竞争提交与部分档位空闲 RSS 仍待优化。完整条件见[本版 Tokio 对照](docs/measurements/p0.16-tokio-matrix.md)和[发行说明](docs/releases/0.1.0-p0.16.md)。
 
 
 ## 执行命令
@@ -19,7 +19,7 @@ target/release/zrun run 'printf "%s\n" ready'
 
 运行 `zrun FILE` 可执行 zrun 语法的普通脚本。文件首行的 shebang 可显式选择其他解释器。Linux 上在首行加入 `# zrun:1` 即可用 `async` 提交命名任务，再用 `await` 等待指定任务。设置 `ZRUN_SOCKET` 可让多个脚本共享执行队列和显式复用缓存。
 
-[脚本语法](docs/native-script.md) · [MCP、Unix socket、复用协议和 Project Z 集成](docs/agent-shell.md) · [GitHub 预览发行](https://github.com/LIghtJUNction/zrun/releases/tag/v0.1.0-p0.15)
+[脚本语法](docs/native-script.md) · [MCP、Unix socket、复用协议和 Project Z 集成](docs/agent-shell.md) · [GitHub 预览发行](https://github.com/LIghtJUNction/zrun/releases/tag/v0.1.0-p0.16)
 
 Omarchy 状态栏可实时查看本地 CLI、原生 Shell 和在线 MCP 服务的命令执行与复用计数。见 [Zrun for Omarchy](packaging/omarchy/README.md)。
 
