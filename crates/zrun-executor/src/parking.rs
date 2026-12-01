@@ -1,7 +1,7 @@
 //! Notification handshake shared by the native executor and its Loom models.
 
 #[cfg(all(test, loom))]
-use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(all(test, loom)))]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -208,6 +208,56 @@ mod tests {
                 panic!("search/park transition lost published work");
             }
             if !parked {
+                flag.disarm();
+            }
+        });
+    }
+
+    #[test]
+    fn model_ready_mask_publication_and_park_cannot_lose_work() {
+        loom::model(|| {
+            let state = Arc::new(WorkerState::default());
+            let mask = Arc::new(AtomicU64::new(0));
+            let queue = Arc::new(Mutex::new(false));
+            let flag = Arc::new(ParkingFlag::default());
+            let token = Arc::new(AtomicBool::new(false));
+            state.enter_search();
+
+            let producer_state = state.clone();
+            let producer_mask = mask.clone();
+            let producer_queue = queue.clone();
+            let producer_flag = flag.clone();
+            let producer_token = token.clone();
+            let producer = thread::spawn(move || {
+                *producer_queue.lock().unwrap() = true;
+                producer_mask.fetch_or(1, Ordering::SeqCst);
+                loom::sync::atomic::fence(Ordering::SeqCst);
+                if producer_state.request_wake() && producer_flag.notify() {
+                    producer_token.store(true, Ordering::Release);
+                }
+            });
+
+            flag.arm();
+            let (found, parked) = if mask.load(Ordering::SeqCst) != 0 {
+                state.leave_search();
+                (*queue.lock().unwrap(), false)
+            } else {
+                state.prepare_park();
+                loom::sync::atomic::fence(Ordering::SeqCst);
+                let found = mask.load(Ordering::SeqCst) != 0 && *queue.lock().unwrap();
+                if found {
+                    state.leave_park();
+                    flag.disarm();
+                }
+                (found, true)
+            };
+
+            producer.join().unwrap();
+            assert!(
+                found || token.load(Ordering::Acquire),
+                "ready-mask publication lost its search or park wake (parked={parked})"
+            );
+            if found {
                 flag.disarm();
             }
         });
