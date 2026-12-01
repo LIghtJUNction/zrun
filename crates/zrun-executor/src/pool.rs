@@ -1,6 +1,6 @@
 //! Multi-worker execution built on the same task ownership protocol as P0.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
@@ -16,6 +16,8 @@ use crate::{DEFAULT_MAX_TASKS, INLINE_REPOLLS, Parker, Runtime, RuntimeStats, Sp
 
 const MAX_WORKERS: usize = 256;
 const STEAL_LIMIT: usize = 8;
+// A local batch trades queue-lock traffic for steal visibility. Reserve one
+// shared runnable per peer before a poll that may block, then batch the rest.
 const LOCAL_BATCH: usize = 32;
 const SUBMISSION_CHUNK: usize = 8;
 const RETAINED_LIMIT: usize = 4;
@@ -39,14 +41,19 @@ static NEXT_PRODUCER: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static PRODUCER_LANE: Cell<usize> = Cell::new(NEXT_PRODUCER.fetch_add(1, Ordering::Relaxed));
     static CURRENT_WORKER: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-    static LOCAL_RETIREMENT: RefCell<Option<LocalRetirement>> = const { RefCell::new(None) };
+    static LOCAL_RETIREMENT: LocalRetirement = const { LocalRetirement {
+        pool: Cell::new(0),
+        lane: Cell::new(0),
+        counts: [const { Cell::new(0) }; MAX_WORKERS],
+        total: Cell::new(0),
+    } };
 }
 
 struct LocalRetirement {
-    pool: usize,
-    lane: usize,
-    counts: Vec<usize>,
-    total: usize,
+    pool: Cell<usize>,
+    lane: Cell<usize>,
+    counts: [Cell<usize>; MAX_WORKERS],
+    total: Cell<usize>,
 }
 
 // Each worker writes its queue mutex and indices frequently. Keep neighboring
@@ -272,15 +279,14 @@ impl SharedPool {
 
     fn retire(&self, shard: usize) {
         let identity = std::ptr::from_ref(self) as usize;
-        let retired = LOCAL_RETIREMENT.try_with(|cell| {
-            let mut state = cell.borrow_mut();
-            let local = state.as_mut()?;
-            if local.pool != identity {
+        let retired = LOCAL_RETIREMENT.try_with(|local| {
+            if local.pool.get() != identity {
                 return None;
             }
-            local.counts[shard] += 1;
-            local.total += 1;
-            Some(local.total >= RETIRE_BATCH)
+            local.counts[shard].set(local.counts[shard].get() + 1);
+            let total = local.total.get() + 1;
+            local.total.set(total);
+            Some(total >= RETIRE_BATCH)
         });
         if retired == Ok(Some(true)) {
             self.flush_retired();
@@ -293,23 +299,19 @@ impl SharedPool {
 
     fn flush_retired(&self) {
         let identity = std::ptr::from_ref(self) as usize;
-        let _ = LOCAL_RETIREMENT.try_with(|cell| {
-            let mut state = cell.borrow_mut();
-            let Some(local) = state.as_mut() else {
-                return;
-            };
-            if local.pool != identity || local.total == 0 {
+        let _ = LOCAL_RETIREMENT.try_with(|local| {
+            if local.pool.get() != identity || local.total.get() == 0 {
                 return;
             }
-            for (index, count) in local.counts.iter_mut().enumerate() {
-                let count = std::mem::take(count);
+            for (index, count) in local.counts[..self.active.len()].iter().enumerate() {
+                let count = count.replace(0);
                 if count != 0 {
-                    self.active[index].retired[local.lane]
+                    self.active[index].retired[local.lane.get()]
                         .count
                         .fetch_add(count, Ordering::Release);
                 }
             }
-            local.total = 0;
+            local.total.set(0);
         });
     }
 
@@ -330,7 +332,9 @@ impl SharedPool {
                 return Some(task);
             }
             let mut ready = lock(&worker.ready);
-            let take = ready.len().min(LOCAL_BATCH);
+            let reserve = self.workers.len() - 1;
+            let take = ready.len().saturating_sub(reserve).clamp(1, LOCAL_BATCH);
+            let take = take.min(ready.len());
             local.extend(ready.drain(..take));
             let task = local.pop_front();
             if self.worker_driven_io && task.is_some() && ready.is_empty() {
@@ -455,12 +459,11 @@ impl SharedPool {
     ) {
         let identity = Arc::as_ptr(self) as usize;
         CURRENT_WORKER.set(Some((identity, own)));
-        LOCAL_RETIREMENT.set(Some(LocalRetirement {
-            pool: identity,
-            lane: own,
-            counts: vec![0; self.active.len()],
-            total: 0,
-        }));
+        LOCAL_RETIREMENT.with(|local| {
+            local.pool.set(identity);
+            local.lane.set(own);
+            local.total.set(0);
+        });
         let worker = &self.workers[own];
         #[cfg(feature = "io")]
         let _driver = match &poller {
@@ -548,7 +551,7 @@ impl SharedPool {
             });
         }
         self.flush_retired();
-        LOCAL_RETIREMENT.set(None);
+        LOCAL_RETIREMENT.with(|local| local.pool.set(0));
         worker.buffered.store(false, Ordering::Relaxed);
         worker.retained.store(0, Ordering::Relaxed);
     }
