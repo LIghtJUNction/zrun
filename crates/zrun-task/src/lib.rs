@@ -228,6 +228,12 @@ impl Task {
     pub fn set_registry_index(&self, index: usize) {
         self.registry_index.store(index, Ordering::Relaxed);
     }
+
+    /// Whether the task's unique terminal transition has been published.
+    #[doc(hidden)]
+    pub fn is_complete(&self) -> bool {
+        self.runnable.is_complete()
+    }
 }
 
 impl TaskRef {
