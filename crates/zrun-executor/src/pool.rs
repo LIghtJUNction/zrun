@@ -24,7 +24,7 @@ const SUBMISSION_CHUNK: usize = 8;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
 const RETIRE_BATCH: usize = 32;
-const IDLE_SPINS: usize = 256;
+const IDLE_SPINS: usize = 512;
 const IDLE_YIELDS: usize = 2;
 
 #[derive(Clone, Copy)]
@@ -1046,7 +1046,7 @@ impl PoolSpawner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::future::{pending, poll_fn};
     use std::sync::atomic::{AtomicBool, Ordering};

@@ -20,6 +20,7 @@ pub(super) struct ParkingFlag {
 /// search to park is one linearized transition. A notifier observes either the
 /// search (the worker still performs its final queue check) or the park (and
 /// claims an armed wait), so coalescing cannot lose a publication.
+#[repr(align(128))]
 #[derive(Default)]
 pub(super) struct WorkerState {
     value: AtomicUsize,
