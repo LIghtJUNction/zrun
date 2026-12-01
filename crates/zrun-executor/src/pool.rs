@@ -675,11 +675,7 @@ impl SharedPool {
             return visible_backlog;
         }
         if !local || matches!(arrival, Arrival::Spawn) || backlog > 1 || !self.worker_driven_io {
-            self.wake_one(
-                owner,
-                !local && matches!(arrival, Arrival::Wake),
-                backlog > 1,
-            );
+            self.wake_one(owner, !local && matches!(arrival, Arrival::Wake));
         }
         visible_backlog
     }
@@ -721,11 +717,11 @@ impl SharedPool {
                 .any(|(index, peer)| index != own && peer.has_ready.load(Ordering::Acquire))
     }
 
-    fn wake_one(&self, owner: usize, direct_owner: bool, surplus: bool) {
+    fn wake_one(&self, owner: usize, direct_owner: bool) {
         if direct_owner && self.workers[owner].parker.notify_waiter() {
             return;
         }
-        if direct_owner && surplus {
+        if direct_owner {
             self.wake_parked_peer(owner, true);
             return;
         }
