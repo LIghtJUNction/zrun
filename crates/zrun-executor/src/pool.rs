@@ -12,9 +12,7 @@ use std::thread::{self, JoinHandle as WorkerThread};
 use zrun_task::{JoinHandle, Scheduler, Task, TaskRef};
 use zrun_time::{Driver, Timer};
 
-use crate::{
-    DEFAULT_MAX_TASKS, INLINE_REPOLLS, Parker, Runtime, RuntimeStats, SpawnError, lock, remove_task,
-};
+use crate::{DEFAULT_MAX_TASKS, INLINE_REPOLLS, Parker, Runtime, RuntimeStats, SpawnError, lock};
 
 const MAX_WORKERS: usize = 256;
 const STEAL_LIMIT: usize = 8;
@@ -56,12 +54,19 @@ struct Worker {
 
 struct Active {
     next_id: u64,
+    admitted: usize,
     tasks: Vec<TaskRef>,
+}
+
+#[repr(align(64))]
+struct RetiredLane {
+    count: AtomicUsize,
 }
 
 #[repr(align(128))]
 struct RegistryShard {
     state: Mutex<Active>,
+    retired: Box<[RetiredLane]>,
     capacity: usize,
 }
 
@@ -169,34 +174,44 @@ impl SharedPool {
         // rejected future's destructor can reenter this pool.
         let mut future = Some(future);
         let (first, rest) = self.active.split_at(preferred);
-        let shards = rest.iter().chain(first);
-        for shard in shards {
+        for shard in rest.iter().chain(first) {
             let mut active = lock(&shard.state);
+            // Close drains this same shard before returning. An admission
+            // that observes open while holding its shard is registered in
+            // the shutdown snapshot.
             if self.closed.load(Ordering::Acquire) {
                 return Err(SpawnError::Shutdown);
             }
-            if active.tasks.len() < shard.capacity {
-                return self.register(&mut active, &mut future);
+            if active.admitted == shard.capacity {
+                let retired = shard
+                    .retired
+                    .iter()
+                    .map(|lane| lane.count.swap(0, Ordering::AcqRel))
+                    .sum::<usize>();
+                active.admitted -= retired;
+                if active.admitted == shard.capacity {
+                    drop(active);
+                    continue;
+                }
+            }
+            let retired = if active.tasks.len() == shard.capacity {
+                self.compact_retired(&mut active)
+            } else {
+                Vec::new()
+            };
+            let result = self.register(&mut active, &mut future);
+            drop(active);
+            // A final TaskRef can run a user result destructor. Do not let
+            // such a destructor reenter the registry while its shard is locked.
+            drop(retired);
+            match result {
+                Err(SpawnError::AtCapacity { .. }) => continue,
+                result => return result,
             }
         }
-
-        // A vacancy may have moved during the first scan. Confirm a genuinely
-        // full pool under a consistent snapshot. Other paths lock one shard
-        // at a time, and concurrent snapshots lock in this same order.
-        let mut states: Vec<_> = self.active.iter().map(|shard| lock(&shard.state)).collect();
-        if self.closed.load(Ordering::Acquire) {
-            return Err(SpawnError::Shutdown);
-        }
-        let Some((active, _)) = states
-            .iter_mut()
-            .zip(self.active.iter())
-            .find(|(active, shard)| active.tasks.len() < shard.capacity)
-        else {
-            return Err(SpawnError::AtCapacity {
-                capacity: self.limit,
-            });
-        };
-        self.register(active, &mut future)
+        Err(SpawnError::AtCapacity {
+            capacity: self.limit,
+        })
     }
 
     fn register<F>(
@@ -219,7 +234,21 @@ impl SharedPool {
         let (task, join) = Task::allocate(id, future, scheduler);
         task.set_registry_index(active.tasks.len());
         active.tasks.push(task.clone());
+        active.admitted += 1;
         Ok((task, join))
+    }
+
+    fn compact_retired(&self, active: &mut Active) -> Vec<TaskRef> {
+        let mut retired = Vec::new();
+        let mut index = 0;
+        while index < active.tasks.len() {
+            if active.tasks[index].is_complete() {
+                retired.push(active.tasks.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        retired
     }
 
     fn local_worker(&self) -> Option<usize> {
@@ -541,8 +570,8 @@ impl Scheduler for SharedPool {
 
     fn finished(&self, task: &Task) {
         let shard = &self.active[task.id() as u8 as usize];
-        let removed = { remove_task(&mut lock(&shard.state).tasks, task) };
-        drop(removed);
+        let lane = self.local_worker().unwrap_or(self.workers.len());
+        shard.retired[lane].count.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -635,8 +664,14 @@ impl Pool {
             .map(|index| RegistryShard {
                 state: Mutex::new(Active {
                     next_id: index as u64,
+                    admitted: 0,
                     tasks: Vec::new(),
                 }),
+                retired: (0..=workers)
+                    .map(|_| RetiredLane {
+                        count: AtomicUsize::new(0),
+                    })
+                    .collect(),
                 capacity: max_tasks / shards + usize::from(index < max_tasks % shards),
             })
             .collect();
@@ -734,7 +769,15 @@ impl Pool {
                 .shared
                 .active
                 .iter()
-                .map(|shard| lock(&shard.state).tasks.len())
+                .map(|shard| {
+                    let active = lock(&shard.state).admitted;
+                    let retired = shard
+                        .retired
+                        .iter()
+                        .map(|lane| lane.count.load(Ordering::Acquire))
+                        .sum();
+                    active.saturating_sub(retired)
+                })
                 .sum(),
             queued_tasks: self
                 .shared
@@ -814,5 +857,48 @@ impl PoolSpawner {
                 .map(|_| Err(SpawnError::Shutdown))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::time::{Duration, Instant};
+
+    use super::Pool;
+    use crate::SpawnError;
+
+    #[test]
+    fn pool_reclaims_terminal_capacity_without_worker_registry_lock() {
+        let mut pool = Pool::with_max_tasks(4, 4).unwrap();
+        let mut handles: Vec<_> = (0..4)
+            .map(|_| pool.spawn(pending::<()>()).unwrap())
+            .collect();
+        assert!(matches!(
+            pool.spawn(pending::<()>()),
+            Err(SpawnError::AtCapacity { capacity: 4 })
+        ));
+
+        let aborted = handles.pop().unwrap();
+        aborted.abort();
+        let result = pool.block_on(aborted);
+        assert!(result.unwrap_err().is_cancelled());
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let replacement = loop {
+            match pool.spawn(pending::<()>()) {
+                Ok(join) => break join,
+                Err(SpawnError::AtCapacity { capacity: 4 }) if Instant::now() < deadline => {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("capacity was not reclaimed: {error}"),
+            }
+        };
+        handles.push(replacement);
+        pool.shutdown();
+        for handle in handles {
+            assert!(pool.block_on(handle).unwrap_err().is_shutdown());
+        }
+        assert_eq!(pool.stats().active_tasks, 0);
     }
 }

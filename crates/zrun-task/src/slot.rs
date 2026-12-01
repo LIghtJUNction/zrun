@@ -53,6 +53,10 @@ impl<T> FutureSlot<T> {
         self.state.abort()
     }
 
+    pub(super) fn is_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
     pub(super) fn begin(&self) -> Claim<'_, T> {
         match self.state.begin() {
             Begin::Skip => Claim::Skip,
