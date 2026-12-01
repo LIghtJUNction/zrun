@@ -851,7 +851,12 @@ impl SharedPool {
         &self,
         preferred: usize,
     ) -> Option<(usize, MutexGuard<'_, VecDeque<TaskRef>>)> {
-        for offset in 0..self.workers.len().min(PUBLISH_PROBES) {
+        let probes = if self.workers.len() <= 4 {
+            self.workers.len()
+        } else {
+            PUBLISH_PROBES
+        };
+        for offset in 0..probes {
             let owner = (preferred + offset) % self.workers.len();
             match self.workers[owner].ready.try_lock() {
                 Ok(ready) => return Some((owner, ready)),
