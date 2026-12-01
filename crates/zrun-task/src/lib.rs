@@ -7,13 +7,17 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 use std::any::Any;
+use std::cell::UnsafeCell;
 use std::fmt;
 use std::future::Future;
+use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, Weak};
+use std::ptr::{self, NonNull};
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+#[cfg(all(test, not(loom)))]
+use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 mod allocation;
@@ -26,6 +30,7 @@ use allocation::{JoinOwner, Operations, poll_waker};
 use references::References;
 use slot::{Claim, FutureSlot, Suspend};
 
+#[cfg(all(test, not(loom)))]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -69,7 +74,7 @@ pub struct JoinHandle<T> {
 }
 
 // SAFETY: the join reservation keeps the cell live across transfers. The
-// mutex synchronizes access to T, and cancellation upgrades atomically.
+// atomic join state synchronizes access to T, and cancellation upgrades atomically.
 unsafe impl<T: Send> Send for JoinHandle<T> {}
 // SAFETY: sharing a handle permits only synchronized cell reads and abort.
 unsafe impl<T: Send> Sync for JoinHandle<T> {}
@@ -86,10 +91,7 @@ impl<T> JoinHandle<T> {
     }
 
     pub fn is_finished(&self) -> bool {
-        matches!(
-            *lock(&self.result().state),
-            JoinState::Ready(_) | JoinState::Taken
-        )
+        self.result().is_finished()
     }
 
     fn result(&self) -> &JoinCell<T> {
@@ -104,76 +106,221 @@ impl<T> Unpin for JoinHandle<T> {}
 impl<T> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Waker cloning and drops may call user code.
+        if let Some(result) = self.result().take_ready() {
+            return Poll::Ready(result);
+        }
+        // Waker cloning may call user code, so finish does it outside JOIN_LOCKED.
         let incoming = cx.waker().clone();
-        let old = {
-            let mut state = lock(&self.result().state);
-            match &mut *state {
-                JoinState::Ready(_) => {
-                    let JoinState::Ready(result) = std::mem::replace(&mut *state, JoinState::Taken)
-                    else {
-                        unreachable!("matched a ready join result");
-                    };
-                    return Poll::Ready(result);
-                }
-                JoinState::Waiting(waker) => {
-                    if waker.as_ref().is_some_and(|old| old.will_wake(&incoming)) {
-                        None
-                    } else {
-                        waker.replace(incoming)
-                    }
-                }
-                JoinState::Taken | JoinState::Detached => {
-                    panic!("join handle polled after completion")
-                }
+        match self.result().poll_waiting(incoming) {
+            JoinPoll::Pending(old) => {
+                drop(old);
+                Poll::Pending
             }
-        };
-        drop(old);
-        Poll::Pending
+            JoinPoll::Ready(result) => Poll::Ready(result),
+        }
     }
 }
 
 impl<T> Drop for JoinHandle<T> {
     fn drop(&mut self) {
-        let discarded = {
-            let mut state = lock(&self.result().state);
-            std::mem::replace(&mut *state, JoinState::Detached)
-        };
-        drop(discarded);
+        self.result().detach();
     }
 }
 
-enum JoinState<T> {
-    Waiting(Option<Waker>),
-    Ready(Result<T, JoinError>),
-    Taken,
-    Detached,
-}
+const JOIN_EMPTY: u8 = 0;
+const JOIN_WAITING: u8 = 1;
+const JOIN_LOCKED: u8 = 2;
+const JOIN_READY: u8 = 3;
+const JOIN_TAKEN: u8 = 4;
+const JOIN_DETACHED: u8 = 5;
 
 struct JoinCell<T> {
-    state: Mutex<JoinState<T>>,
+    state: AtomicU8,
+    result: UnsafeCell<MaybeUninit<Result<T, JoinError>>>,
+    waker: UnsafeCell<Option<Waker>>,
 }
 
+// SAFETY: state publishes exclusive access to the waker and result. READY is
+// terminal for the producer; a JoinHandle uniquely consumes or detaches it.
+unsafe impl<T: Send> Sync for JoinCell<T> {}
+
 impl<T> JoinCell<T> {
-    fn finish(&self, value: Result<T, JoinError>) {
-        let mut value = Some(value);
-        let waker = {
-            let mut state = lock(&self.state);
-            if let JoinState::Waiting(slot) = &mut *state {
-                let waiter = slot.take();
-                *state = JoinState::Ready(value.take().expect("completion has one result"));
-                waiter
-            } else {
-                None
-            }
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        // Detached result values may execute user destructors.
-        drop(value);
+    #[inline]
+    fn is_finished(&self) -> bool {
+        matches!(self.state.load(Ordering::Acquire), JOIN_READY | JOIN_TAKEN)
     }
+
+    #[inline]
+    fn take_ready(&self) -> Option<Result<T, JoinError>> {
+        if self.state.load(Ordering::Acquire) != JOIN_READY {
+            return None;
+        }
+        // SAFETY: READY publishes one initialized result and the producer never
+        // touches it again. The JoinHandle is the unique consumer.
+        let result = unsafe { ptr::read(self.result.get()).assume_init() };
+        self.state.store(JOIN_TAKEN, Ordering::Relaxed);
+        Some(result)
+    }
+
+    #[inline]
+    fn finish(&self, value: Result<T, JoinError>) {
+        // SAFETY: EMPTY readers never access result. Publish it with the
+        // winning CAS; a losing racer may still own JOIN_LOCKED but accesses
+        // only the distinct waker field until this slot is read back.
+        unsafe { (*self.result.get()).write(value) };
+        if self
+            .state
+            .compare_exchange(JOIN_EMPTY, JOIN_READY, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+
+        // SAFETY: the failed CAS means this producer did not publish READY.
+        // LOCKED and DETACHED transitions exclude result access, so recover the
+        // one value written above before either returning or locking a waiter.
+        let mut value = Some(unsafe { ptr::read(self.result.get()).assume_init() });
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            match state {
+                JOIN_WAITING => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            JOIN_WAITING,
+                            JOIN_LOCKED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: JOIN_LOCKED grants exclusive waker access
+                        // and the result remains private to the producer.
+                        unsafe {
+                            (*self.result.get())
+                                .write(value.take().expect("completion has one result"))
+                        };
+                        let waker = unsafe { &mut *self.waker.get() }.take();
+                        self.state.store(JOIN_READY, Ordering::Release);
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        return;
+                    }
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_DETACHED => {
+                    drop(value);
+                    return;
+                }
+                JOIN_EMPTY => unreachable!("join transitioned backwards to empty"),
+                JOIN_READY | JOIN_TAKEN => unreachable!("completion delivered twice"),
+                _ => unreachable!("invalid join state"),
+            }
+        }
+    }
+
+    #[inline]
+    fn poll_waiting(&self, incoming: Waker) -> JoinPoll<T> {
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            match state {
+                JOIN_EMPTY | JOIN_WAITING => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            state,
+                            JOIN_LOCKED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: JOIN_LOCKED grants exclusive waker access.
+                        let slot = unsafe { &mut *self.waker.get() };
+                        let old = if slot
+                            .as_ref()
+                            .is_some_and(|waker| waker.will_wake(&incoming))
+                        {
+                            None
+                        } else {
+                            slot.replace(incoming)
+                        };
+                        self.state.store(JOIN_WAITING, Ordering::Release);
+                        return JoinPoll::Pending(old);
+                    }
+                }
+                JOIN_READY => {
+                    return JoinPoll::Ready(
+                        self.take_ready()
+                            .expect("READY owns the join result until taken"),
+                    );
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_TAKEN | JOIN_DETACHED => panic!("join handle polled after completion"),
+                _ => unreachable!("invalid join state"),
+            }
+        }
+    }
+
+    #[inline]
+    fn detach(&self) {
+        loop {
+            let state = self.state.load(Ordering::Acquire);
+            match state {
+                JOIN_EMPTY => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            state,
+                            JOIN_DETACHED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        return;
+                    }
+                }
+                JOIN_WAITING => {
+                    if self
+                        .state
+                        .compare_exchange_weak(
+                            state,
+                            JOIN_LOCKED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        // SAFETY: JOIN_LOCKED grants exclusive waker access.
+                        let waiter = unsafe { &mut *self.waker.get() }.take();
+                        self.state.store(JOIN_DETACHED, Ordering::Release);
+                        drop(waiter);
+                        return;
+                    }
+                }
+                JOIN_READY => {
+                    // SAFETY: READY publishes this result once, and the
+                    // detached handle exclusively owns its consumption.
+                    let result = unsafe { ptr::read(self.result.get()).assume_init() };
+                    self.state.store(JOIN_DETACHED, Ordering::Relaxed);
+                    drop(result);
+                    return;
+                }
+                JOIN_LOCKED => std::hint::spin_loop(),
+                JOIN_TAKEN | JOIN_DETACHED => return,
+                _ => unreachable!("invalid join state"),
+            }
+        }
+    }
+}
+
+enum JoinPoll<T> {
+    Pending(Option<Waker>),
+    Ready(Result<T, JoinError>),
 }
 
 /// Internal executor integration. Implementations must not poll in enqueue.
@@ -186,12 +333,12 @@ pub trait Scheduler: Send + Sync {
 /// The type-erased header of a task allocation.
 #[doc(hidden)]
 pub struct Task {
-    id: u64,
-    registry_index: AtomicUsize,
     runnable: FutureSlot<()>,
     future_live: AtomicBool,
-    scheduler: Weak<dyn Scheduler>,
     references: References,
+    registry_index: AtomicUsize,
+    id: u64,
+    scheduler: Weak<dyn Scheduler>,
     operations: &'static Operations,
 }
 
@@ -228,19 +375,48 @@ impl Task {
     pub fn set_registry_index(&self, index: usize) {
         self.registry_index.store(index, Ordering::Relaxed);
     }
-}
 
-impl TaskRef {
-    fn schedule(&self) {
-        if self.runnable.wake() {
-            self.enqueue();
+    /// Whether the task's unique terminal transition has been published.
+    #[doc(hidden)]
+    pub fn is_complete(&self) -> bool {
+        self.runnable.is_complete()
+    }
+
+    #[inline]
+    fn finished(&self) {
+        if let Some(scheduler) = self.scheduler.upgrade() {
+            scheduler.finished(self);
         }
     }
 
+    #[inline(always)]
+    fn schedule(&self) {
+        if self.runnable.wake()
+            && let Some(scheduler) = self.scheduler.upgrade()
+        {
+            self.references.retain_task();
+            scheduler.enqueue(TaskRef(NonNull::from(self)));
+        }
+    }
+
+    #[inline(always)]
     fn enqueue(&self) {
         if let Some(scheduler) = self.scheduler.upgrade() {
-            scheduler.enqueue(self.clone());
+            self.references.retain_task();
+            scheduler.enqueue(TaskRef(NonNull::from(self)));
         }
+    }
+}
+
+impl TaskRef {
+    #[inline(always)]
+    fn schedule(&self) {
+        Task::schedule(self);
+    }
+
+    #[inline(always)]
+    fn enqueue(&self) {
+        Task::enqueue(self);
     }
 
     fn request_abort(&self) {
@@ -249,14 +425,9 @@ impl TaskRef {
         }
     }
 
-    fn finished(&self) {
-        if let Some(scheduler) = self.scheduler.upgrade() {
-            scheduler.finished(self);
-        }
-    }
-
     /// Run at most one poll. Repeated or stale runnable entries are harmless;
     /// only the Queued -> Running transition can extract the future.
+    #[inline(always)]
     pub fn run_once(&self) {
         self.run_budget(0);
     }
@@ -264,6 +435,7 @@ impl TaskRef {
     /// Poll and immediately drive a bounded number of notifications observed
     /// during those polls. The driver keeps the future and its waker across
     /// the inline polls. When the budget expires, it publishes one runnable.
+    #[inline(always)]
     pub fn run_budget(&self, inline_repolls: usize) {
         if self.poll_budget(inline_repolls) {
             self.enqueue();
@@ -273,18 +445,40 @@ impl TaskRef {
     /// Drive an owned runnable taken from its scheduler. When another runnable
     /// is due, `requeue` must return it to that scheduler unless it has closed.
     /// The callback owns the only publication for this transition.
+    #[inline(always)]
     pub fn run_owned(self, inline_repolls: usize, requeue: impl FnOnce(Self)) {
-        if self.poll_budget(inline_repolls) {
+        self.run_owned_with(inline_repolls, requeue, Task::finished);
+    }
+
+    /// Drive an owned runnable while the caller retains its scheduler.
+    ///
+    /// `on_finish` is called exactly once for a terminal task and receives a
+    /// borrowed header so schedulers already held by the driver need not
+    /// upgrade the weak scheduler reference.
+    #[inline(always)]
+    pub fn run_owned_with(
+        self,
+        inline_repolls: usize,
+        requeue: impl FnOnce(Self),
+        on_finish: impl FnOnce(&Task),
+    ) {
+        if self.poll_budget_with(inline_repolls, on_finish) {
             requeue(self);
         }
     }
 
-    fn poll_budget(&self, mut inline_repolls: usize) -> bool {
+    #[inline(always)]
+    fn poll_budget(&self, inline_repolls: usize) -> bool {
+        self.poll_budget_with(inline_repolls, Task::finished)
+    }
+
+    #[inline(always)]
+    fn poll_budget_with(&self, mut inline_repolls: usize, on_finish: impl FnOnce(&Task)) -> bool {
         let owner = match self.runnable.begin() {
             Claim::Skip => return false,
             Claim::Poll(owner) => owner,
             Claim::Cancel((), reason) => {
-                self.finish_failure(reason.error());
+                self.finish_failure_with(reason.error(), on_finish);
                 return false;
             }
         };
@@ -307,7 +501,7 @@ impl TaskRef {
                         Suspend::Idle => return false,
                         Suspend::Requeue => return true,
                         Suspend::Cancel((), reason) => {
-                            self.finish_failure(reason.error());
+                            self.finish_failure_with(reason.error(), on_finish);
                             return false;
                         }
                     }
@@ -315,19 +509,28 @@ impl TaskRef {
                 Ok(Poll::Ready(())) => {
                     // The poll destroyed the future before publishing success.
                     owner.complete();
-                    self.finished();
+                    on_finish(self);
                     return false;
                 }
                 Err(payload) => {
                     owner.complete();
-                    self.finish_failure(JoinError::Panicked(panic_message(payload)));
+                    self.finish_failure_with(
+                        JoinError::Panicked(panic_message(payload)),
+                        on_finish,
+                    );
                     return false;
                 }
             }
         }
     }
 
+    #[inline]
     fn finish_failure(&self, error: JoinError) {
+        self.finish_failure_with(error, Task::finished);
+    }
+
+    #[inline]
+    fn finish_failure_with(&self, error: JoinError, on_finish: impl FnOnce(&Task)) {
         // A panicking destructor is caught after the future has been removed
         // from task state. Cancellation/shutdown retain their original reason.
         // SAFETY: all callers won a terminal transition. A prior panic may
@@ -336,7 +539,7 @@ impl TaskRef {
         // A foreign join waker may panic. Lifecycle cleanup still has to retire
         // the task; delivery already consumed the channel's unique sender.
         self.fail_join(error);
-        self.finished();
+        on_finish(self);
     }
 
     /// Terminate an unpolled/idle task on the driver thread. A concurrent poll
@@ -359,7 +562,7 @@ impl TaskRef {
     fn fail_join(&self, error: JoinError) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: an execution reference or the finalizer protects the
-            // allocation, and the result cell uses a mutex.
+            // allocation, and the result cell uses an atomic publication state.
             unsafe { (self.operations.fail)(self.pointer(), error) };
         }));
     }
@@ -393,6 +596,7 @@ struct YieldNow(bool);
 impl Future for YieldNow {
     type Output = ();
 
+    #[inline(always)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         if self.0 {
             Poll::Ready(())
@@ -404,6 +608,214 @@ impl Future for YieldNow {
     }
 }
 
+#[cfg(all(test, loom))]
+mod join_model {
+    use super::{JOIN_DETACHED, JOIN_EMPTY, JOIN_LOCKED, JOIN_READY, JOIN_TAKEN, JOIN_WAITING};
+    use loom::cell::UnsafeCell;
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use loom::thread;
+
+    struct Value(Arc<AtomicUsize>);
+
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Mirrors JoinCell's state transitions while using Loom's cell model for
+    /// the result slot. A poll and detach never run concurrently, as required
+    /// by the unique mutable JoinHandle.
+    struct Cell {
+        state: AtomicU8,
+        result: UnsafeCell<Option<Value>>,
+    }
+
+    impl Cell {
+        fn new() -> Self {
+            Self {
+                state: AtomicU8::new(JOIN_EMPTY),
+                result: UnsafeCell::new(None),
+            }
+        }
+
+        fn take_ready(&self) -> Option<Value> {
+            if self.state.load(Ordering::Acquire) != JOIN_READY {
+                return None;
+            }
+            let value = self.result.with_mut(|slot| {
+                // SAFETY: with_mut models exclusive access granted by READY.
+                unsafe { &mut *slot }.take()
+            });
+            self.state.store(JOIN_TAKEN, Ordering::Relaxed);
+            value
+        }
+
+        fn poll(&self) -> Option<Value> {
+            if let Some(value) = self.take_ready() {
+                return Some(value);
+            }
+            loop {
+                let state = self.state.load(Ordering::Acquire);
+                match state {
+                    JOIN_EMPTY | JOIN_WAITING => {
+                        if self
+                            .state
+                            .compare_exchange_weak(
+                                state,
+                                JOIN_LOCKED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            self.state.store(JOIN_WAITING, Ordering::Release);
+                            return None;
+                        }
+                    }
+                    JOIN_READY => return self.take_ready(),
+                    JOIN_LOCKED => loom::thread::yield_now(),
+                    _ => panic!("terminal join was polled"),
+                }
+            }
+        }
+
+        fn finish(&self, value: Value) {
+            self.result.with_mut(|slot| {
+                // SAFETY: only finish writes before competing for publication.
+                assert!(unsafe { &mut *slot }.replace(value).is_none());
+            });
+            if self
+                .state
+                .compare_exchange(JOIN_EMPTY, JOIN_READY, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            let mut value = self.result.with_mut(|slot| {
+                // SAFETY: publication has not succeeded and no terminal
+                // transition may access the slot until the next CAS.
+                unsafe { &mut *slot }.take()
+            });
+            loop {
+                let state = self.state.load(Ordering::Acquire);
+                match state {
+                    JOIN_WAITING => {
+                        if self
+                            .state
+                            .compare_exchange_weak(
+                                JOIN_WAITING,
+                                JOIN_LOCKED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            self.result.with_mut(|slot| {
+                                // SAFETY: JOIN_LOCKED excludes poll and detach.
+                                assert!(
+                                    unsafe { &mut *slot }
+                                        .replace(value.take().unwrap())
+                                        .is_none()
+                                )
+                            });
+                            self.state.store(JOIN_READY, Ordering::Release);
+                            return;
+                        }
+                    }
+                    JOIN_LOCKED => loom::thread::yield_now(),
+                    JOIN_DETACHED => {
+                        drop(value);
+                        return;
+                    }
+                    _ => panic!("completion transitioned through an invalid state"),
+                }
+            }
+        }
+
+        fn detach(&self) {
+            loop {
+                let state = self.state.load(Ordering::Acquire);
+                match state {
+                    JOIN_EMPTY => {
+                        if self
+                            .state
+                            .compare_exchange_weak(
+                                JOIN_EMPTY,
+                                JOIN_DETACHED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                    JOIN_WAITING => {
+                        if self
+                            .state
+                            .compare_exchange_weak(
+                                JOIN_WAITING,
+                                JOIN_LOCKED,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            self.state.store(JOIN_DETACHED, Ordering::Release);
+                            return;
+                        }
+                    }
+                    JOIN_READY => {
+                        drop(self.result.with_mut(|slot| {
+                            // SAFETY: READY transferred exclusive result
+                            // ownership to the detached JoinHandle.
+                            unsafe { &mut *slot }.take()
+                        }));
+                        self.state.store(JOIN_DETACHED, Ordering::Relaxed);
+                        return;
+                    }
+                    JOIN_LOCKED => loom::thread::yield_now(),
+                    JOIN_TAKEN | JOIN_DETACHED => return,
+                    _ => panic!("invalid detach state"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_finish_racing_detach_drops_result_once() {
+        loom::model(|| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let cell = Arc::new(Cell::new());
+            let producer = cell.clone();
+            let value_drops = drops.clone();
+            let finishing = thread::spawn(move || producer.finish(Value(value_drops)));
+            cell.detach();
+            finishing.join().unwrap();
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(cell.state.load(Ordering::Relaxed), JOIN_DETACHED);
+        });
+    }
+
+    #[test]
+    fn model_finish_racing_poll_publishes_one_result() {
+        loom::model(|| {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let cell = Arc::new(Cell::new());
+            let producer = cell.clone();
+            let value_drops = drops.clone();
+            let finishing = thread::spawn(move || producer.finish(Value(value_drops)));
+            let ready = cell.poll();
+            finishing.join().unwrap();
+            drop(ready.or_else(|| cell.poll()));
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+            assert_eq!(cell.state.load(Ordering::Relaxed), JOIN_TAKEN);
+        });
+    }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
@@ -412,6 +824,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{RawWaker, RawWakerVTable};
 
     #[derive(Default)]
     struct TestScheduler {
@@ -457,6 +870,44 @@ mod tests {
 
     fn poll_join<T>(join: &mut JoinHandle<T>) -> Poll<Result<T, JoinError>> {
         Pin::new(join).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn ready_join_does_not_clone_the_current_waker() {
+        unsafe fn clone_would_panic(_: *const ()) -> RawWaker {
+            panic!("READY join cloned the incoming waker");
+        }
+        unsafe fn no_op(_: *const ()) {}
+
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_would_panic, no_op, no_op, no_op);
+        let raw = RawWaker::new(std::ptr::null(), &VTABLE);
+        // SAFETY: the vtable's callbacks do not access the data pointer.
+        let waker = unsafe { Waker::from_raw(raw) };
+        let (scheduler, _task, mut join) = setup(async { 42 });
+        assert!(scheduler.run());
+        assert_eq!(
+            Pin::new(&mut join).poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(42))
+        );
+    }
+
+    #[test]
+    fn owned_run_uses_the_callers_terminal_callback() {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let callback_finishes = finishes.clone();
+        let (scheduler, task, mut join) = setup(async { 9 });
+        let owned = lock(&scheduler.queue).pop_front().unwrap();
+        assert!(TaskRef::ptr_eq(&task, &owned));
+        owned.run_owned_with(
+            0,
+            |_| panic!("completed task was requeued"),
+            move |_| {
+                callback_finishes.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        assert_eq!(finishes.load(Ordering::Relaxed), 1);
+        assert_eq!(scheduler.finished.load(Ordering::Relaxed), 0);
+        assert_eq!(poll_join(&mut join), Poll::Ready(Ok(9)));
     }
 
     struct Tracked {

@@ -25,7 +25,7 @@ pub use pool::{Pool, PoolSpawner};
 pub const DEFAULT_MAX_TASKS: usize = 65_536;
 const TASK_TURN_BUDGET: usize = 64;
 const READY_BATCH: usize = 16;
-const INLINE_REPOLLS: usize = 2;
+const INLINE_REPOLLS: usize = 16;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -425,11 +425,15 @@ impl Runtime {
                 else {
                     break;
                 };
-                task.run_owned(INLINE_REPOLLS, |task| {
-                    // This drive owns the runnable and cannot be asleep or
-                    // shut down while inside its own poll loop.
-                    lock(&self.shared.state).ready.push_back(task);
-                });
+                task.run_owned_with(
+                    INLINE_REPOLLS,
+                    |task| {
+                        // This drive owns the runnable and cannot be asleep or
+                        // shut down while inside its own poll loop.
+                        lock(&self.shared.state).ready.push_back(task);
+                    },
+                    |task| Scheduler::finished(&*self.shared, task),
+                );
                 // Poll at least one available task even if the root wakes
                 // itself on every poll; neither side can starve the other.
                 if signal.notified.load(Ordering::Acquire) {
