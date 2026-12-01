@@ -21,6 +21,7 @@ const STEAL_LIMIT: usize = 8;
 // shared runnable per peer before a poll that may block, then batch the rest.
 const LOCAL_BATCH: usize = 32;
 const SUBMISSION_CHUNK: usize = 8;
+const PRODUCER_LANE_DEPTH: usize = 64;
 const RETAINED_LIMIT: usize = 4;
 const RETAINED_TURNS: usize = 3;
 const RETIRE_BATCH: usize = 32;
@@ -119,9 +120,16 @@ impl ReadyMask {
     ) -> Option<TaskRef> {
         let word_count = workers.div_ceil(64);
         let start_word = own / 64;
+        let words: [u64; 4] = std::array::from_fn(|word| {
+            if word < word_count {
+                self.words[word].load(order)
+            } else {
+                0
+            }
+        });
         for word_offset in 0..word_count {
             let word_index = (start_word + word_offset) % word_count;
-            let mut mask = self.words[word_index].load(order);
+            let mut mask = words[word_index];
             if (word_index + 1) * 64 > workers {
                 mask &= (1 << (workers % 64)) - 1;
             }
@@ -143,7 +151,7 @@ impl ReadyMask {
                 mask &= mask - 1;
             }
             if word_offset + 1 == word_count {
-                let mut wrap = self.words[start_word].load(order);
+                let mut wrap = words[start_word];
                 let before = own % 64;
                 if before == 0 {
                     wrap = 0;
@@ -254,7 +262,7 @@ impl SharedPool {
         let backlog = self.publish(task, owner, caller.is_some(), Arrival::Spawn);
         // Once the owner has a full steal batch waiting, let this producer
         // try another queue. No extra queue lock or depth counter is needed.
-        if backlog > STEAL_LIMIT && caller.is_none() && !self.worker_driven_io {
+        if backlog > PRODUCER_LANE_DEPTH && caller.is_none() && !self.worker_driven_io {
             let _ = PRODUCER_LANE.try_with(|lane| lane.set(owner + 1));
         }
         Ok(join)
@@ -775,7 +783,7 @@ impl SharedPool {
         arrival: Arrival,
     ) -> usize {
         let worker = &self.workers[owner];
-        let (backlog, visible_backlog, owner_had_work) = {
+        let (visible_backlog, owner_had_work) = {
             let mut ready = lock(&worker.ready);
             if self.closed.load(Ordering::Acquire) {
                 return 0;
@@ -790,7 +798,6 @@ impl SharedPool {
             }
             let backlog = ready.len();
             (
-                backlog,
                 backlog
                     + usize::from(worker.buffered.load(Ordering::Relaxed))
                     + worker.retained.load(Ordering::Relaxed),
@@ -803,9 +810,10 @@ impl SharedPool {
         if !local && !self.worker_driven_io && owner_had_work && matches!(arrival, Arrival::Spawn) {
             return visible_backlog;
         }
-        if !local || matches!(arrival, Arrival::Spawn) || backlog > 1 || !self.worker_driven_io {
-            self.wake_one(owner, !local && matches!(arrival, Arrival::Wake));
+        if local && matches!(arrival, Arrival::Wake) {
+            return visible_backlog;
         }
+        self.wake_one(owner, !local && matches!(arrival, Arrival::Wake));
         visible_backlog
     }
 

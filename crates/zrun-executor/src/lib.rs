@@ -25,7 +25,7 @@ pub use pool::{Pool, PoolSpawner};
 pub const DEFAULT_MAX_TASKS: usize = 65_536;
 const TASK_TURN_BUDGET: usize = 64;
 const READY_BATCH: usize = 16;
-const INLINE_REPOLLS: usize = 2;
+const INLINE_REPOLLS: usize = 16;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
