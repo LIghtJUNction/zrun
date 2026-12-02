@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as tmp:
         os.chdir(root)
         termios.tcsetwinsize(0, (24, 96))
         env = dict(os.environ, TERM="xterm-256color", ZRUN_PROMPT="plain", HOME=tmp,
+                   ZRUN_NO_RC="1",
                    XDG_STATE_HOME=str(root / "state"), XDG_RUNTIME_DIR=str(runtime),
                    PATH=tmp, ZRUN_SHELL="/missing-shell")
         env.pop("NO_COLOR", None)
@@ -211,6 +212,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if pid == 0:
         os.chdir(root)
         env = dict(os.environ, TERM="xterm-256color", ZRUN_PROMPT="plain", HOME=tmp,
+                   ZRUN_NO_RC="1",
                    XDG_STATE_HOME=str(root / "state"), PATH=tmp)
         env.pop("NO_COLOR", None)
         os.execve(binary, [binary, "-i"], env)
