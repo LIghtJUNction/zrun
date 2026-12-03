@@ -51,6 +51,26 @@ printf '%s' "$UNSET_PROBE" """,
     "parameter defaults and trim": """x=abc.txt; printf '%s:%s' "${x%.txt}" "${missing:-fallback}" """,
     "command status and short circuit": """false && printf bad; true || printf bad; exit 37""",
     "background wait": """(exit 7) & wait "$!"; printf '%s' "$?" """,
+    "multiline function and return": """f() {
+        local value=inner
+        if true; then printf '<%s>' "$value"; return 7; fi
+        printf bad
+    }
+    value=outer; f; printf ':%s:%s' "$?" "$value" """,
+    "multiline substitution and heredoc": """value=hello
+printf '<%s>' "$(cat <<EOF
+$value some "quotes"
+EOF
+)"
+""",
+    "nested default substitution": """value=yes; printf '<%s>' "${value:-$(echo bad >&2)}" "${missing:-$(printf 'two words')}" """,
+    "subshell in command substitution": """printf '<%s>' "$( (printf one); printf two )" """,
+    "arithmetic loop and assignment": """for ((i=0; i<3; i++)); do printf "%s" "$i"; done; printf ':%s:%s' "$((i++))" "$i" """,
+    "lexical glob quoting": """touch 'a*1.txt' abc.txt .hidden.txt; printf '<%s>' 'a*'?.txt *.txt""",
+    "pattern suffix removal and quoted pattern": """value=a.b.c; printf '<%s>' "${value%.*}" "${value%%.*}"; [[ 'two words' == two* && 'two words' != "two*" ]] && printf yes""",
+    "process substitution for input redirection": """cat < <(printf 'hello\\n')""",
+    "process substitution for output redirection": """printf hello > >(cat)""",
+    "unquoted parameter splitting": """v='one two'; printf '<%s>' $v "$v" """,
 }
 def run(command, script, env):
     with tempfile.TemporaryDirectory(prefix="zrun-bash-compat-") as root:

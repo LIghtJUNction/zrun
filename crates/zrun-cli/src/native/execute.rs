@@ -1,5 +1,10 @@
+mod arithmetic;
+mod compound;
 mod directories;
+mod jobs;
 mod parameters;
+mod patterns;
+mod process_substitution;
 mod script;
 mod substitution;
 use super::{
@@ -11,9 +16,9 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, Seek, Write},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -21,12 +26,33 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+type SubstitutionRunner<'a> = dyn FnMut(&State, &Program) -> io::Result<String> + 'a;
+
+#[derive(Clone)]
+struct LocalValue {
+    local: Option<String>,
+    exported: Option<OsString>,
+    array: Option<Vec<String>>,
+    readonly: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct State {
     pub cwd: PathBuf,
     dirs: Vec<PathBuf>,
     pub env: BTreeMap<OsString, OsString>,
     locals: BTreeMap<String, String>,
+    arrays: BTreeMap<String, Vec<String>>,
+    functions: BTreeMap<String, Arc<syntax::Command>>,
+    function_locals: Vec<BTreeMap<String, LocalValue>>,
+    loop_depth: usize,
+    loop_control: Option<(bool, usize)>,
+    jobs: Arc<jobs::Jobs>,
+    last_background: Option<u32>,
+    exit_trap: Option<String>,
+    extended_glob: bool,
+    nullglob: bool,
+    zsh_dialect: bool,
     readonly: std::collections::BTreeSet<String>,
     all_export: bool,
     errexit: bool,
@@ -62,11 +88,25 @@ impl State {
         env.remove(OsStr::new(crate::stats::MANAGED_PARENT));
         env.insert("SHELL".into(), std::env::current_exe()?.into_os_string());
         env.insert("PWD".into(), cwd.as_os_str().into());
+        let zsh_dialect = env
+            .get(OsStr::new("ZRUN_DIALECT"))
+            .is_some_and(|mode| mode == "zsh");
         Ok(Self {
             cwd,
             dirs: Vec::new(),
             env,
             locals: BTreeMap::new(),
+            arrays: BTreeMap::new(),
+            functions: BTreeMap::new(),
+            function_locals: Vec::new(),
+            loop_depth: 0,
+            loop_control: None,
+            jobs: Default::default(),
+            last_background: None,
+            exit_trap: None,
+            extended_glob: false,
+            nullglob: false,
+            zsh_dialect,
             aliases: BTreeMap::new(),
             readonly: Default::default(),
             all_export: false,
@@ -92,6 +132,7 @@ impl State {
     fn value(&self, k: &str) -> Option<String> {
         match k {
             "?" => Some(self.status.to_string()),
+            "!" => self.last_background.map(|id| id.to_string()),
             "#" => Some(self.positional.len().saturating_sub(1).to_string()),
             "$" => Some(std::process::id().to_string()),
             "@" => Some(
@@ -107,13 +148,87 @@ impl State {
                 .ok()
                 .and_then(|index| self.positional.get(index))
                 .map(|s| s.to_string_lossy().into_owned()),
-            _ => self.locals.get(k).cloned().or_else(|| {
-                self.env
-                    .get(OsStr::new(k))
-                    .map(|v| v.to_string_lossy().into_owned())
-            }),
+            _ => self
+                .locals
+                .get(k)
+                .cloned()
+                .or_else(|| self.arrays.get(k).and_then(|v| v.first().cloned()))
+                .or_else(|| {
+                    self.env
+                        .get(OsStr::new(k))
+                        .map(|v| v.to_string_lossy().into_owned())
+                }),
         }
     }
+    fn array_element(&self, name: &str, index: &str) -> Option<String> {
+        let array = self.arrays.get(name)?;
+        let raw = index.parse::<i64>().ok()?;
+        let index = if raw < 0 {
+            array.len() as i64 + raw
+        } else if self.zsh_dialect && raw > 0 {
+            raw - 1
+        } else {
+            raw
+        };
+        array.get(usize::try_from(index).ok()?).cloned()
+    }
+
+    fn stopped(&self) -> bool {
+        self.interrupted
+            || self.exit.is_some()
+            || self.returning.is_some()
+            || self.loop_control.is_some()
+    }
+
+    fn loop_stops(&mut self) -> bool {
+        if let Some((break_loop, depth)) = self.loop_control {
+            self.loop_control = (depth > 1).then(|| (break_loop, depth - 1));
+            return break_loop || depth > 1;
+        }
+        self.stopped()
+    }
+
+    fn restore_function_locals(&mut self) {
+        let Some(scope) = self.function_locals.pop() else {
+            return;
+        };
+        for (key, state) in scope {
+            self.locals.remove(&key);
+            self.env.remove(OsStr::new(&key));
+            self.arrays.remove(&key);
+            self.readonly.remove(&key);
+            if let Some(value) = state.local {
+                self.locals.insert(key.clone(), value);
+            }
+            if let Some(value) = state.exported {
+                self.env.insert(key.clone().into(), value);
+            }
+            if let Some(value) = state.array {
+                self.arrays.insert(key.clone(), value);
+            }
+            if state.readonly {
+                self.readonly.insert(key);
+            }
+        }
+    }
+
+    pub(super) fn finish(&mut self, streams: &Streams, control: &Arc<Control>) -> u8 {
+        let code = self.exit.unwrap_or(self.status);
+        self.run_exit_trap(streams, control, code)
+    }
+
+    fn run_exit_trap(&mut self, streams: &Streams, control: &Arc<Control>, code: u8) -> u8 {
+        if let Some(trap) = self.exit_trap.take() {
+            self.exit = None;
+            self.status = code;
+            self.interrupted = false;
+            if let Ok(program) = syntax::program(&trap) {
+                execute(self, &program, streams, control, false, None);
+            }
+        }
+        self.exit.unwrap_or(code)
+    }
+
     fn expand(&self, name: &str) -> io::Result<String> {
         match self.value(name) {
             Some(value) => Ok(value),
@@ -121,41 +236,165 @@ impl State {
             None => Ok(String::new()),
         }
     }
+    fn expanded_var(&self, name: &str, status: &Cell<Option<u8>>) -> io::Result<String> {
+        if name == "?"
+            && let Some(status) = status.get()
+        {
+            return Ok(status.to_string());
+        }
+        self.expand(name)
+    }
+
+    fn assign_array_element(&mut self, name: &str, raw: i64, value: String) -> io::Result<()> {
+        if self.readonly.contains(name) {
+            return Err(error(format!("{name}: readonly variable")));
+        }
+        let array = self.arrays.entry(name.to_owned()).or_default();
+        let index = if raw < 0 {
+            array.len() as i64 + raw
+        } else if self.zsh_dialect && raw > 0 {
+            raw - 1
+        } else {
+            raw
+        };
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|&index| index < 65_536)
+            .ok_or_else(|| error("array index out of range"))?;
+        if array.len() <= index {
+            array.resize_with(index + 1, String::new);
+        }
+        array[index] = value;
+        Ok(())
+    }
+
     fn word(
-        &self,
+        &mut self,
         word: &Word,
         split_substitutions: bool,
         substitution_status: &Cell<Option<u8>>,
-        mut substitute: impl FnMut(&Program) -> io::Result<String>,
+        substitute: &mut SubstitutionRunner<'_>,
     ) -> io::Result<Vec<String>> {
+        if let [Part::Array(name, index)] = word.as_slice()
+            && index == "@"
+        {
+            return Ok(self.arrays.get(name).cloned().unwrap_or_default());
+        }
         let mut fields = substitution::Fields::default();
-        let expanded_value = |name: &str| {
-            if name == "?"
-                && let Some(status) = substitution_status.get()
-            {
-                return Some(status.to_string());
-            }
-            self.value(name)
-        };
-        let expand = |name: &str| expanded_value(name).map_or_else(|| self.expand(name), Ok);
+        let do_glob = split_substitutions
+            && word
+                .iter()
+                .any(|part| matches!(part, Part::Glob('*' | '?' | '[')));
         for part in word {
             match part {
+                Part::Text(text) if do_glob => fields.literal(&patterns::escape(text)),
                 Part::Text(text) => fields.literal(text),
-                Part::Var(name) => fields.literal(&expand(name)?),
+                Part::Glob(c) => fields.literal(c.encode_utf8(&mut [0; 4])),
+                Part::Process(..) => return Err(error("unexpected process substitution context")),
+                Part::Var(name, quoted) => {
+                    let value = self.expanded_var(name, substitution_status)?;
+                    if !quoted && split_substitutions && !self.zsh_dialect {
+                        let ifs = self.value("IFS");
+                        fields.split(&value, ifs.as_deref().unwrap_or(" \t\n"));
+                    } else {
+                        fields.literal(&value);
+                    }
+                }
+                Part::Tilde(tilde, literal) => {
+                    use brush_parser::word::TildeExpr::*;
+                    let value = match tilde {
+                        Home => self.value("HOME").unwrap_or_else(|| "~".to_owned()),
+                        WorkingDir => self.cwd.to_string_lossy().into_owned(),
+                        OldWorkingDir => self.value("OLDPWD").unwrap_or_else(|| "~-".to_owned()),
+                        NthDirFromTopOfDirStack { n, .. } if *n == 0 => {
+                            self.cwd.to_string_lossy().into_owned()
+                        }
+                        NthDirFromTopOfDirStack { n, .. } => {
+                            self.dirs.iter().rev().nth(n - 1).map_or_else(
+                                || literal.clone(),
+                                |path| path.to_string_lossy().into_owned(),
+                            )
+                        }
+                        NthDirFromBottomOfDirStack { n } => self.dirs.get(*n).map_or_else(
+                            || literal.clone(),
+                            |path| path.to_string_lossy().into_owned(),
+                        ),
+                        UserHome(_) => literal.clone(),
+                    };
+                    fields.literal(&value);
+                }
+                Part::ZshIndex(name, index, quoted) => {
+                    if self.zsh_dialect {
+                        fields.literal(&self.array_element(name, index).unwrap_or_default());
+                    } else {
+                        let value = self.expanded_var(name, substitution_status)?;
+                        if split_substitutions && !quoted {
+                            let ifs = self.value("IFS");
+                            fields.split(&value, ifs.as_deref().unwrap_or(" \t\n"));
+                        } else {
+                            fields.literal(&value);
+                        }
+                        fields.literal(&format!("[{index}]"));
+                    }
+                }
+                Part::Arithmetic(source) => fields
+                    .literal(&arithmetic::evaluate(self, &arithmetic::parse(source)?)?.to_string()),
+                Part::Array(name, index) => {
+                    let value = if index == "*" {
+                        let separator = self.value("IFS").unwrap_or_else(|| " ".to_owned());
+                        let separator = separator
+                            .chars()
+                            .next()
+                            .map_or_else(String::new, |c| c.to_string());
+                        self.arrays.get(name).map(|items| items.join(&separator))
+                    } else {
+                        self.array_element(name, index)
+                    };
+                    fields.literal(value.as_deref().unwrap_or_default());
+                }
                 Part::Default {
                     name,
                     value,
                     if_empty,
+                    quoted,
                 } => {
-                    let found = expanded_value(name).filter(|v| !if_empty || !v.is_empty());
-                    fields.literal(found.as_deref().unwrap_or(value));
+                    let found = if name == "?" {
+                        Some(self.expanded_var(name, substitution_status)?)
+                    } else {
+                        self.value(name)
+                    };
+                    let found = found.filter(|v| !if_empty || !v.is_empty());
+                    let value = match found {
+                        Some(value) => value,
+                        None => self
+                            .word(value, false, substitution_status, substitute)?
+                            .join(" "),
+                    };
+                    if split_substitutions && !quoted && !self.zsh_dialect {
+                        let ifs = self.value("IFS");
+                        fields.split(&value, ifs.as_deref().unwrap_or(" \t\n"));
+                    } else {
+                        fields.literal(&value);
+                    }
                 }
-                Part::Trim { name, suffix } => {
-                    let value = expand(name)?;
-                    fields.literal(value.strip_suffix(suffix).unwrap_or(&value));
+                Part::Trim {
+                    name,
+                    suffix,
+                    longest,
+                } => {
+                    let value = self.expanded_var(name, substitution_status)?;
+                    let suffix = self
+                        .word(
+                            &syntax::parse_word(suffix)?,
+                            false,
+                            substitution_status,
+                            substitute,
+                        )?
+                        .join(" ");
+                    fields.literal(patterns::trim_suffix(&value, &suffix, *longest)?);
                 }
                 Part::Substitution { program, quoted } => {
-                    let text = substitute(program)?;
+                    let text = substitute(self, program)?;
                     if split_substitutions && !quoted {
                         let ifs = self.value("IFS");
                         fields.split(&text, ifs.as_deref().unwrap_or(" \t\n"));
@@ -165,9 +404,25 @@ impl State {
                 }
             }
         }
-        Ok(fields.finish(word.is_empty()))
+        let fields = fields.finish(word.is_empty());
+        if do_glob {
+            patterns::paths(&self.cwd, fields, self.nullglob)
+        } else {
+            Ok(fields)
+        }
     }
     fn report_unbound(&self, error: &io::Error, err: &File) -> io::Result<()> {
+        if self.zsh_dialect
+            && let Some(unbound) = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<UnboundVariable>())
+        {
+            return writeln!(
+                &*err,
+                "zsh:{}: {}: parameter not set",
+                self.line_number, unbound.0
+            );
+        }
         writeln!(
             &*err,
             "{}: line {}: {error}",
@@ -208,10 +463,16 @@ impl State {
         let Some(first) = command.words.first() else {
             return Ok(false);
         };
-        if command.negated || !command.redirects.is_empty() {
+        if command.negated || command.action.is_some() || !command.redirects.is_empty() {
             return Ok(false);
         }
-        let Ok(names) = self.word(first, false, &Cell::new(None), |_| {
+        if first
+            .iter()
+            .any(|part| !matches!(part, Part::Text(_) | Part::Tilde(..)))
+        {
+            return Ok(false);
+        }
+        let Ok(names) = self.word(first, false, &Cell::new(None), &mut |_, _| {
             Err(error("dynamic command name"))
         }) else {
             return Ok(false);
@@ -222,6 +483,7 @@ impl State {
         if name.is_empty()
             || super::BUILTINS.contains(&name.as_str())
             || self.aliases.contains_key(name)
+            || self.functions.contains_key(name)
             || name
                 .split_once('=')
                 .is_some_and(|(key, _)| syntax::identifier(key))
@@ -287,7 +549,10 @@ impl State {
                         .parse::<u8>()
                         .map_err(|_| error("exit needs a status in 0..255"))?,
                 };
-                if name == "return" && self.source_depth > 0 {
+                if name == "return" {
+                    if self.source_depth == 0 && self.function_locals.is_empty() {
+                        return Err(error("return: only valid in a function or sourced file"));
+                    }
                     self.returning = Some(code);
                 } else {
                     self.exit = Some(code);
@@ -340,7 +605,7 @@ impl State {
                     {
                         return Err(error("invalid alias name"));
                     }
-                    let program = syntax::parse(body)?;
+                    let program = syntax::program(body)?;
                     let [(Link::Always, pipeline)] = program.as_slice() else {
                         return Err(error("alias needs one command"));
                     };
@@ -371,6 +636,68 @@ impl State {
             "set" => self.set_parameters(args, out)?,
             "setopt" | "unsetopt" => self.set_named_options(name, args, streams)?,
             "shift" => self.shift_parameters(args)?,
+            "local" => {
+                for arg in args {
+                    let name = arg.split('=').next().unwrap_or_default();
+                    if !syntax::identifier(name) {
+                        return Err(error("local: invalid variable name"));
+                    }
+                    let Some(scope) = self.function_locals.last_mut() else {
+                        return Err(error("local: only valid inside a function"));
+                    };
+                    scope.entry(name.to_owned()).or_insert_with(|| LocalValue {
+                        local: self.locals.get(name).cloned(),
+                        exported: self.env.get(OsStr::new(name)).cloned(),
+                        array: self.arrays.get(name).cloned(),
+                        readonly: self.readonly.contains(name),
+                    });
+                    let value = arg.split_once('=').map_or("", |(_, value)| value);
+                    self.assign(name, value.to_owned(), false)?;
+                }
+                0
+            }
+            "break" | "continue" => {
+                let count = match args {
+                    [] => 1,
+                    [count] => count
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&v| v > 0)
+                        .ok_or_else(|| error(format!("{name}: expected a positive loop count")))?,
+                    _ => return Err(error(format!("{name}: too many arguments"))),
+                };
+                if self.loop_depth != 0 {
+                    self.loop_control = Some((name == "break", count.min(self.loop_depth)));
+                }
+                0
+            }
+            "wait" => self.jobs.wait(args)?,
+            "trap" => {
+                match args {
+                    [handler, event] if event == "EXIT" || event == "0" => {
+                        if handler == "-" {
+                            self.exit_trap = None;
+                        } else {
+                            syntax::program(handler)?;
+                            self.exit_trap = Some(handler.clone());
+                        }
+                    }
+                    [] => {
+                        if let Some(handler) = &self.exit_trap {
+                            writeln!(out, "trap -- '{}' EXIT", handler.replace('\'', "'\\''"))?;
+                        }
+                    }
+                    _ => return Err(error("trap: expected ACTION EXIT")),
+                }
+                0
+            }
+            "shopt" => match args {
+                [flag, option] if option == "nullglob" && matches!(flag.as_str(), "-s" | "-u") => {
+                    self.nullglob = flag == "-s";
+                    0
+                }
+                _ => return Err(error("shopt: expected -s or -u nullglob")),
+            },
             "readonly" | "export" | "typeset" | "declare" => {
                 self.declare_variables(name, args, out)?
             }
@@ -410,9 +737,24 @@ impl Streams {
             err: self.err.try_clone()?,
         })
     }
+    fn here(&mut self, text: &str) -> io::Result<()> {
+        // SAFETY: the static C string is terminated, and success returns a newly owned fd.
+        let fd = unsafe { libc::memfd_create(c"zrun-here".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a new fd which is transferred to File.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(text.as_bytes())?;
+        file.rewind()?;
+        self.input = file;
+        Ok(())
+    }
+
     fn redirect(&mut self, op: Redirect, path: &Path) -> io::Result<()> {
         match op {
             Redirect::Input => self.input = File::open(path)?,
+            Redirect::Here => return Err(error("unexpected expanded here-document path")),
             Redirect::ErrorToOutput => self.err = self.out.try_clone()?,
             Redirect::OutputToError => self.out = self.err.try_clone()?,
             _ => {
@@ -551,11 +893,13 @@ fn pipeline(
     let pipefail = state.pipefail;
     let mut input = None;
     let mut exits = false;
+    let mut process_substitutions = process_substitution::Substitutions::default();
     // Noninteractive foreground commands inherit the caller's process group so
     // interrupts and hangups delivered to a script also reach its children.
     let owns_group = tty || control.background;
     for (i, ast) in cmds.iter().enumerate() {
         let last = i + 1 == cmds.len();
+        let first_substitution = process_substitutions.len();
         let mut streams = base.copy()?;
         if let Some(fd) = input.take() {
             streams.input = fd;
@@ -579,7 +923,7 @@ fn pipeline(
         let substitution_status = Cell::new(None);
         let mut expand = || -> io::Result<Vec<String>> {
             let mut words: Vec<String> = Vec::new();
-            let mut substitute = |program: &Program| {
+            let mut substitute = |state: &State, program: &Program| {
                 let previous = substitution_status.get().unwrap_or(state.status);
                 let (text, code) =
                     substitution::run(state, program, previous, base, control, tty, signal)?;
@@ -587,7 +931,15 @@ fn pipeline(
                 Ok(text)
             };
             for w in &ast.words[n..] {
-                if matches!(w.as_slice(), [Part::Var(name)] if name == "@") {
+                if let [Part::Process(direction, program)] = w.as_slice() {
+                    let file = process_substitutions.open(
+                        direction,
+                        state.clone(),
+                        program.clone(),
+                        base,
+                    )?;
+                    words.push(format!("/dev/fd/{}", file.as_raw_fd()));
+                } else if matches!(w.as_slice(), [Part::Var(name, _)] if name == "@") {
                     words.extend(
                         state
                             .positional
@@ -597,7 +949,10 @@ fn pipeline(
                     );
                 } else {
                     let declaration = words.first().is_some_and(|name| {
-                        matches!(name.as_str(), "export" | "readonly" | "typeset" | "declare")
+                        matches!(
+                            name.as_str(),
+                            "export" | "readonly" | "typeset" | "declare" | "local"
+                        )
                     });
                     words.extend(state.word(
                         w,
@@ -613,8 +968,9 @@ fn pipeline(
                 && !matches!(name.as_str(), "command" | "builtin" | "exec")
                 && let Some((_, definition)) = state.aliases.get(name)
             {
+                let definition = definition.clone();
                 let mut expansion = Vec::new();
-                for word in definition {
+                for word in &definition {
                     expansion.extend(state.word(
                         word,
                         true,
@@ -635,11 +991,35 @@ fn pipeline(
             }
             assignments.append(&mut words);
             for (op, path) in &ast.redirects {
-                let paths = state.word(path, true, &substitution_status, &mut substitute)?;
+                if let [Part::Process(direction, program)] = path.as_slice() {
+                    let file = process_substitutions.open(
+                        direction,
+                        state.clone(),
+                        program.clone(),
+                        base,
+                    )?;
+                    match op {
+                        Redirect::Input => streams.input = file.try_clone()?,
+                        Redirect::Output => streams.out = file.try_clone()?,
+                        Redirect::Error => streams.err = file.try_clone()?,
+                        _ => return Err(error("unsupported process substitution redirection")),
+                    }
+                    continue;
+                }
+                let paths = state.word(
+                    path,
+                    *op != Redirect::Here,
+                    &substitution_status,
+                    &mut substitute,
+                )?;
                 let [path] = paths.as_slice() else {
                     return Err(error("ambiguous redirect"));
                 };
-                streams.redirect(*op, &state.cwd.join(path))?;
+                if *op == Redirect::Here {
+                    streams.here(path)?;
+                } else {
+                    streams.redirect(*op, &state.cwd.join(path))?;
+                }
             }
             Ok(assignments)
         };
@@ -654,6 +1034,46 @@ fn pipeline(
             }
             Err(error) => return Err(error),
         };
+        if let Some(action) = &ast.action {
+            if cmds.len() == 1 {
+                let result = compound::Context {
+                    streams: &streams,
+                    control,
+                    tty,
+                    signal,
+                }
+                .action(state, action);
+                drop(streams);
+                let status = result?;
+                process_substitutions.finish()?;
+                return Ok(status);
+            }
+            let mut stage = state.clone();
+            if last {
+                statuses[i] = compound::Context {
+                    streams: &streams,
+                    control,
+                    tty: false,
+                    signal: None,
+                }
+                .action(&mut stage, action)?;
+            } else {
+                let (action, control) = (action.clone(), Arc::clone(control));
+                writers.push((
+                    i,
+                    std::thread::Builder::new().spawn(move || {
+                        compound::Context {
+                            streams: &streams,
+                            control: &control,
+                            tty: false,
+                            signal: None,
+                        }
+                        .action(&mut stage, &action)
+                    })?,
+                ));
+            }
+            continue;
+        }
         let assignments = words[..n]
             .iter()
             .map(|word| word.split_once('=').expect("validated assignment"));
@@ -705,6 +1125,44 @@ fn pipeline(
             statuses[i] = substitution_status.get().unwrap_or(0);
             continue;
         }
+        if words
+            .get(n)
+            .is_some_and(|word| !matches!(word.as_str(), "command" | "builtin" | "exec"))
+            && let Some(function) = state.functions.get(&args[0]).cloned()
+        {
+            let context = compound::Context {
+                streams: &streams,
+                control,
+                tty,
+                signal,
+            };
+            if cmds.len() == 1 && n == 0 {
+                return context.function(state, function, &args[1..]);
+            }
+            let mut stage = state.clone();
+            for (key, val) in assignments {
+                stage.assign(key, val.to_owned(), true)?;
+            }
+            let args = args[1..].to_vec();
+            if last {
+                statuses[i] = context.function(&mut stage, function, &args)?;
+            } else {
+                let control = Arc::clone(control);
+                writers.push((
+                    i,
+                    std::thread::Builder::new().spawn(move || {
+                        compound::Context {
+                            streams: &streams,
+                            control: &control,
+                            tty: false,
+                            signal: None,
+                        }
+                        .function(&mut stage, function, &args)
+                    })?,
+                ));
+            }
+            continue;
+        }
         // A non-final builtin may fill a pipe before the following command starts.
         // Writers own a private session. The final builtin can update the parent.
         let native = args.first().is_some_and(|name| {
@@ -753,6 +1211,8 @@ fn pipeline(
             && n == 0
             && let Some(code) = state.builtin(args, &mut streams, control, tty, signal)?
         {
+            drop(streams);
+            process_substitutions.finish()?;
             return Ok(code);
         }
         let Some((name, rest)) = args.split_first() else {
@@ -813,6 +1273,21 @@ fn pipeline(
         }
         let handoff = (tty && pipeline.children.is_empty() && state.terminal_handoff.is_none())
             .then(super::terminal_resume::Handoff::capture);
+        let inherited = process_substitutions.descriptors_since(first_substitution);
+        if !inherited.is_empty() {
+            // SAFETY: before exec, the child only clears CLOEXEC on its own pipe endpoints
+            // using async-signal-safe fcntl. The parent's descriptors remain untouched.
+            unsafe {
+                cmd.pre_exec(move || {
+                    for &fd in &inherited {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
         let child = match cmd.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -865,6 +1340,9 @@ fn pipeline(
             .join()
             .map_err(|_| error("builtin pipeline stage panicked"))??;
     }
+    if !state.interrupted {
+        process_substitutions.finish()?;
+    }
     let code = if pipefail {
         statuses
             .into_iter()
@@ -907,8 +1385,12 @@ pub(super) fn execute(
                     .is_some_and(|source| source.is::<UnboundVariable>()) =>
             {
                 let _ = state.report_unbound(&e, &streams.err);
-                let code = state.expansion_exit.unwrap_or(1);
-                state.exit = state.expansion_exit;
+                let code = if state.zsh_dialect {
+                    1
+                } else {
+                    state.expansion_exit.unwrap_or(1)
+                };
+                state.exit = state.expansion_exit.map(|_| code);
                 state.ignore_errexit = previous;
                 state.status = code;
                 return code;
@@ -941,8 +1423,7 @@ pub(super) fn execute(
             state.exit = Some(state.status);
         }
         state.ignore_errexit = previous;
-        if state.exit.is_some()
-            || state.returning.is_some()
+        if state.stopped()
             || signal.is_some_and(|signal| {
                 signal.terminate.load(std::sync::atomic::Ordering::SeqCst) != 0
             })

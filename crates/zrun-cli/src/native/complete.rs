@@ -547,7 +547,7 @@ mod tests {
         fs::create_dir(f.root.join("bin/brook")).unwrap();
         symlink("bravo", f.root.join("bin/bright")).unwrap();
         symlink("absent", f.root.join("bin/broken")).unwrap();
-        assert_eq!(f.run("br", "").candidates, ["bravo", "bright"]);
+        assert_eq!(f.run("br", "").candidates, ["bravo", "break", "bright"]);
         assert_eq!(f.apply("bra", ""), "bravo ");
         assert_eq!(f.run("as", "").candidates, ["async"]);
         assert_eq!(f.apply("aw", ""), "await ");
@@ -606,7 +606,7 @@ mod tests {
             "cat ./alpha\\ ",
         ] {
             let line = f.apply(prefix, "");
-            let program = syntax::parse(&line).unwrap();
+            let program = syntax::program(&line).unwrap();
             let word = &program[0].1[0].words[1];
             assert!(
                 matches!(&word[..],[syntax::Part::Text(text)] if text==&format!("./{name}")),
@@ -769,7 +769,7 @@ mod tests {
         assert_eq!(span, 4..10);
         let mut line = line.to_owned();
         line.replace_range(span, &insert);
-        let parsed = syntax::parse(&line).unwrap();
+        let parsed = syntax::program(&line).unwrap();
         assert!(matches!(&parsed[0].1[0].words[1][..],[syntax::Part::Text(s)] if s==name));
         assert!(matches!(&parsed[0].1[0].words[2][..],[syntax::Part::Text(s)] if s=="tail"));
         assert!(select("printf $X", 9, name).is_none());

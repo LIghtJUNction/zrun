@@ -174,3 +174,18 @@ pub(super) fn test(
         }
     }
 }
+
+pub(super) fn extended_unary(cwd: &Path, op: &str, value: &str) -> std::io::Result<bool> {
+    unary(cwd, op, value).ok_or_else(|| super::error(format!("[[: unsupported operator {op}")))
+}
+
+pub(super) fn extended_binary(
+    cwd: &Path,
+    left: &str,
+    op: &str,
+    right: &str,
+) -> std::io::Result<bool> {
+    binary(cwd, left, op, right)
+        .map_err(super::error)?
+        .ok_or_else(|| super::error(format!("[[: unsupported operator {op}")))
+}

@@ -100,9 +100,9 @@ enum Line {
 const BUILTINS: &[&str] = &[
     ".", "eval", "return", "source", ":", "[", "test", "ai", "alias", "async", "await", "builtin",
     "bye", "cd", "chdir", "dirs", "popd", "pushd", "command", "exec", "exit", "export", "false",
-    "declare", "echo", "print", "printf", "pwd", "read", "readonly", "set", "setopt", "shift",
-    "shell", "typeset", "true", "type", "unalias", "unset", "unsetopt", "whence", "where", "which",
-    "zsh-call",
+    "declare", "local", "break", "continue", "wait", "trap", "shopt", "echo", "print", "printf",
+    "pwd", "read", "readonly", "set", "setopt", "shift", "shell", "typeset", "true", "type",
+    "unalias", "unset", "unsetopt", "whence", "where", "which", "zsh-call",
 ];
 
 struct Session {
@@ -128,13 +128,45 @@ impl Session {
     }
     fn line(&mut self, line: &str, tty: bool, signal: Option<&Interrupt>) -> io::Result<()> {
         self.state.interrupted = false;
-        for stmt in syntax::statements(line) {
-            self.statement(stmt, tty, signal)?;
-            if self.state.exit.is_some() || self.state.interrupted {
-                break;
+        if let Some(statements) = syntax::control_statements(line) {
+            for statement in statements {
+                self.statement(statement, tty, signal)?;
+                if self.state.exit.is_some() || self.state.interrupted {
+                    break;
+                }
             }
+        } else {
+            self.run_program(line, syntax::program(line)?, tty, signal)?;
         }
         Ok(())
+    }
+
+    fn run_program(
+        &mut self,
+        line: &str,
+        program: syntax::Program,
+        tty: bool,
+        signal: Option<&Interrupt>,
+    ) -> io::Result<()> {
+        if !program.is_empty()
+            && (!self.prompt_navigation || !self.state.auto_cd(line, &program)?)
+        {
+            execute::execute(
+                &mut self.state,
+                &program,
+                &self.io,
+                &self.control,
+                tty,
+                signal,
+            );
+        } else if !program.is_empty() {
+            self.state.status = 0;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> u8 {
+        self.state.finish(&self.io, &self.control)
     }
     fn statement(&mut self, line: &str, tty: bool, signal: Option<&Interrupt>) -> io::Result<()> {
         let line = line.trim();
@@ -153,7 +185,7 @@ impl Session {
                     .strip_prefix("--")
                     .and_then(|s| s.strip_prefix(char::is_whitespace))
                     .ok_or_else(|| error("usage: async NAME -- COMMAND"))?;
-                let program = syntax::parse(body)?;
+                let program = syntax::program(body)?;
                 if program.is_empty() {
                     return Err(error("usage: async NAME -- COMMAND"));
                 }
@@ -169,6 +201,7 @@ impl Session {
                     .and_then(|s| s.strip_prefix(char::is_whitespace))
                     .ok_or_else(|| error("usage: shell -- COMMAND"))?;
                 let cmd = syntax::Command {
+                    action: None,
                     negated: false,
                     words: [
                         crate::shell()?.to_string_lossy().to_string(),
@@ -189,7 +222,7 @@ impl Session {
                 )
             }
             _ => {
-                let program = syntax::parse(line)?;
+                let program = syntax::program(line)?;
                 if self.prompt_navigation && self.state.auto_cd(line, &program)? {
                     0
                 } else {
@@ -212,15 +245,16 @@ pub(super) fn interactive() -> io::Result<u8> {
     let mut session = Session::new(vec![])?;
     session.state.expansion_exit = None;
     session.startup();
-    if let Some(code) = session.state.exit {
-        return Ok(code);
+    if session.state.exit.is_some() {
+        return Ok(session.finish());
     }
     session.prompt_navigation = true;
     let signal = Interrupt::new()?;
     let mut history = history::History::load();
+    let mut pending = String::new();
     loop {
         signal.editing.store(true, Ordering::SeqCst);
-        let line = editor::read_line(&signal, &session.state, &mut history);
+        let line = editor::read_line(&signal, &session.state, &mut history, !pending.is_empty());
         signal.editing.store(false, Ordering::SeqCst);
         let terminate = signal.terminate.load(Ordering::SeqCst);
         if terminate != 0 {
@@ -229,22 +263,46 @@ pub(super) fn interactive() -> io::Result<u8> {
         }
         match line? {
             Line::Text(s) => {
-                if let Err(e) = session.line(&s, true, Some(&signal)) {
-                    eprintln!("zrun: {e}");
+                pending.push_str(&s);
+                match session.line(&pending, true, Some(&signal)) {
+                    Err(ref e)
+                        if syntax::incomplete(e)
+                            && pending.len() < crate::execution::Batch::MAX_INPUT =>
+                    {
+                        pending.push('\n');
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("zrun: {e}");
+                        session.state.status = 2;
+                    }
+                    Ok(()) => {}
+                }
+                pending.clear();
+            }
+            Line::Cancel => {
+                pending.clear();
+                session.state.status = 130;
+            }
+            Line::Rejected => {
+                pending.clear();
+                session.state.status = 2;
+            }
+            Line::Eof => {
+                if !pending.is_empty() {
+                    eprintln!("zrun: incomplete command at end of input");
                     session.state.status = 2;
                 }
+                return Ok(session.finish());
             }
-            Line::Cancel => session.state.status = 130,
-            Line::Rejected => session.state.status = 2,
-            Line::Eof => return Ok(session.state.status),
         }
         let terminate = signal.terminate.load(Ordering::SeqCst);
         if terminate != 0 {
             signal_hook::low_level::emulate_default_handler(terminate)?;
             return Ok(128 + terminate as u8);
         }
-        if let Some(exit) = session.state.exit {
-            return Ok(exit);
+        if session.state.exit.is_some() {
+            return Ok(session.finish());
         }
         if let Some(handoff) = session.state.terminal_handoff.take() {
             handoff.before_prompt(&session.state)?;
@@ -263,24 +321,57 @@ pub(super) fn command(script: &OsStr, args: Vec<OsString>, interactive_rc: bool)
             return Ok(code);
         }
     }
-    for (index, line) in script.lines().enumerate() {
-        session.state.line_number = index + 1;
-        session.line(line, io::stdin().is_terminal(), None)?;
-        if let Some(exit) = session.state.exit {
-            return Ok(exit);
-        }
-    }
-    Ok(session.state.status)
+    session.input(io::Cursor::new(script), io::stdin().is_terminal())?;
+    Ok(session.finish())
 }
 
 pub(super) fn source(input: impl BufRead, args: Vec<OsString>) -> io::Result<u8> {
     let mut session = Session::new(args)?;
+    session.input(input, io::stdin().is_terminal())?;
+    Ok(session.finish())
+}
+
+impl Session {
+    fn input(&mut self, input: impl BufRead, tty: bool) -> io::Result<()> {
+        stream_commands(input, |source, number| {
+            self.state.line_number = number;
+            self.line(source, tty, None)?;
+            Ok(self.state.exit.is_none())
+        })
+    }
+}
+
+fn stream_commands(
+    input: impl BufRead,
+    mut ready: impl FnMut(&str, usize) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut pending = String::new();
+    let mut number = 0;
+    let mut start = 1;
+    let mut incomplete = None;
     stream_lines(input, |line| {
-        session.line(line, io::stdin().is_terminal(), None)?;
-        session.state.line_number += 1;
-        Ok(session.state.exit.is_none())
+        number += 1;
+        if pending.is_empty() {
+            start = number;
+        }
+        pending.push_str(line);
+        if pending.len() > crate::execution::Batch::MAX_INPUT {
+            return Err(error("command exceeded the input limit"));
+        }
+        match ready(&pending, start) {
+            Err(error) if syntax::incomplete(&error) => {
+                pending.push('\n');
+                incomplete = Some(error);
+                Ok(true)
+            }
+            result => {
+                pending.clear();
+                incomplete = None;
+                result
+            }
+        }
     })?;
-    Ok(session.state.exit.unwrap_or(session.state.status))
+    incomplete.map_or(Ok(()), Err)
 }
 
 fn stream_lines(

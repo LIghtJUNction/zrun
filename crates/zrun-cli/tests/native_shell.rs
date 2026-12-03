@@ -59,6 +59,10 @@ with tempfile.TemporaryDirectory() as root:
    time.sleep(.02)
   os.write(fd,b'\x03');expect(b'zrun> ')
   line('echo substitution_signal=$?');expect(b'substitution_signal=130\r\n');expect(b'zrun> ')
+  line('f() {');expect(b'> ')
+  line('echo MULTILINE;');expect(b'> ')
+  line('}');expect(b'zrun> ')
+  line('f');expect(b'MULTILINE\r\n');expect(b'zrun> ')
   line('stty echo; echo EDITOR_READY');expect(b'EDITOR_READY\r\n');expect(b'zrun> ')
   os.write(fd,b'echo SHOULD_NOT_RUN');expect(b'SHOULD_NOT_RUN');os.write(fd,b'\x03');expect(b'\x1b[?2004hzrun> ')
   line("async cleanup -- sh -c 'echo $$ > pid; exec sleep 25'");expect(b'zrun> ')
@@ -517,5 +521,33 @@ fn native_command_substitution_uses_session_state_without_a_backend() {
         output.stdout,
         b"<inner)><outer>[prea][][b][post][]:7:two words<tick>"
     );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn native_multiline_program_routes_compounds_and_redirections_without_a_backend() {
+    let script = r#"
+    helper() {
+        local variable=local
+        printf '%s:' "$variable"
+        return 7
+    }
+    variable=outer
+    helper
+    printf '%s:%s:' "$?" "$variable"
+    { printf stdout; printf stderr >&2; } 2>&1
+    printf ':%s' "$(cat <<EOF
+$variable
+EOF
+)"
+    printf ':pipe' > >(cat)
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_zrun"))
+        .env("ZRUN_SHELL", "/missing-backend")
+        .args(["-c", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"local:7:outer:stdoutstderr:outer:pipe");
     assert!(output.stderr.is_empty(), "{output:?}");
 }

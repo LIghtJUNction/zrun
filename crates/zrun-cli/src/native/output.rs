@@ -75,6 +75,45 @@ fn text(value: &str, interpret: bool, output: &mut Vec<u8>) -> bool {
     true
 }
 
+pub(super) fn ansi_c_quote(value: &str) -> String {
+    let mut bytes = Vec::new();
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        match chars.peek().copied() {
+            Some(c @ ('\'' | '"')) => {
+                chars.next();
+                bytes.push(c as u8);
+            }
+            Some(prefix @ ('u' | 'U')) => {
+                chars.next();
+                let mut value = 0;
+                let mut count = 0;
+                for _ in 0..if prefix == 'u' { 4 } else { 8 } {
+                    let Some(digit) = chars.peek().and_then(|c| c.to_digit(16)) else {
+                        break;
+                    };
+                    chars.next();
+                    value = value * 16 + digit;
+                    count += 1;
+                }
+                if count == 0 {
+                    bytes.extend_from_slice(&[b'\\', prefix as u8]);
+                } else if let Some(unicode) = char::from_u32(value) {
+                    bytes.extend_from_slice(unicode.encode_utf8(&mut [0; 4]).as_bytes());
+                }
+            }
+            _ => {
+                escaped(&mut chars, &mut bytes, false);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes.split(|&b| b == 0).next().unwrap_or_default()).into_owned()
+}
+
 pub(super) fn print(name: &str, args: &[String], out: &mut impl Write) -> io::Result<u8> {
     let mut newline = true;
     let mut escapes = true;

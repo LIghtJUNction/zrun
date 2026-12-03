@@ -34,18 +34,13 @@ impl State {
         signal: Option<&Interrupt>,
     ) -> io::Result<u8> {
         let mut result = 0;
-        super::super::stream_lines(input, |line| {
-            for stmt in syntax::statements(line) {
-                let program = syntax::parse(stmt)?;
-                if program.is_empty() {
-                    continue;
-                }
+        super::super::stream_commands(input, |source, number| {
+            let program = syntax::program(source)?;
+            if !program.is_empty() {
+                self.line_number = number;
                 result = execute(self, &program, streams, control, tty, signal);
-                if self.returning.is_some() || self.exit.is_some() || self.interrupted {
-                    return Ok(false);
-                }
             }
-            Ok(true)
+            Ok(!self.stopped())
         })?;
         Ok(result)
     }

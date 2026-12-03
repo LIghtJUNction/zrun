@@ -47,10 +47,13 @@ impl State {
                 "errexit" => self.errexit = enable_option,
                 "pipefail" => self.pipefail = enable_option,
                 "unset" => self.nounset = !enable_option,
+                "extendedglob" => self.extended_glob = enable_option,
+                "nullglob" => self.nullglob = enable_option,
                 _ => {
                     writeln!(
                         streams.err,
-                        "zrun:{command}:{}: no such option: {name}",
+                        "{}:{command}:{}: no such option: {name}",
+                        if self.zsh_dialect { "zsh" } else { "zrun" },
                         self.line_number
                     )?;
                     status = 1;

@@ -24,9 +24,15 @@ await first
 例如 `read -rsp 'Password: ' PASSWORD && export PASSWORD`。读取的值不会作为命令进入历史。
 
 
-原生语法支持单双引号、反斜杠转义、变量与位置参数、命令替换、管道、`&&`、`||` 及常用文件重定向。它按输入行解析；通配符展开、函数、循环、多行引号和交互历史尚未实现。可用 `zrun --shell -c '…'` 调用配置的兼容 shell，或在 zrun 提示符输入 `shell -- 命令`。兼容 shell 的路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
+原生 shell 支持函数、条件和循环、`case`、`[[ … ]]`、数组、算术展开、路径通配、括号子会话、here-document、管道和文件重定向。可用 `&` 启动后台任务，`wait "$!"` 等待最近启动的任务。输入尚未结束时，终端会显示续行提示。
 
-同一输入行内可用 `$(命令)` 或反引号捕获标准输出。替换复用原生解析器和当前会话的变量及目录，内部状态修改留在替换中。输出末尾的换行会被移除，未引用的输出按 `IFS` 分割，捕获上限为 64 KiB。
+`$(命令)` 和反引号在原生会话副本中运行并捕获标准输出。输出末尾的换行会被移除，未引用的命令替换输出按 `IFS` 分割，捕获上限为 64 KiB。`<(命令)` 和 `>(命令)` 分别提供读和写的管道端点。
+
+默认数组下标从 0 开始，未引用的普通参数按 `IFS` 分割。启动 zrun 前设置 `ZRUN_DIALECT=zsh`，数组下标从 1 开始，普通参数默认保留为一个字段。两种模式都在 zrun 内执行。仓库的 `scripts/check-bash-compat.py` 和 `scripts/check-zsh-compat.py` 用实际 Bash 和 Zsh 比较退出码和输出。
+
+命令替换中的 `case` 分支目前需要完整括号，例如 `$(case "$value" in (foo) printf ok;; esac)`。
+
+需要指定外部解释器时，可以用 `zrun --shell -c '…'`，或在 zrun 提示符输入 `shell -- 命令`。外部解释器路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
 
 命名任务也可通过专用的 `# zrun:1` 文件提交给受管队列。该格式支持显式输入版本、超时及跨客户端复用。命令服务另有 `zrun run`、`zrun batch` 和 MCP 入口。详见[受管脚本语法](native-script.md)。
 

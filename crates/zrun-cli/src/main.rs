@@ -53,6 +53,7 @@ const HELP: &str = "Usage:
   zrun --version
   zrun --native-shell-version     Print the native Linux shell interface version
 
+ZRUN_DIALECT=zsh selects native Zsh-style array indices and parameter splitting.
 ZRUN_SHELL overrides the Unix zrun/shell configuration file and SHELL.
 ZRUN_WORKERS selects the worker count for the managed runtime.
 ZRUN_IO_DRIVER selects thread (default) or worker at multiple workers.

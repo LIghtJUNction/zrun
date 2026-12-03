@@ -33,15 +33,35 @@ CASES = {
     "one-based arrays": """x=(one two); printf '%s' "$x[1]" """,
     "extended glob": """setopt EXTENDED_GLOB; [[ x123 = x[0-9]## ]] && printf yes""",
     "here-document": """name=world; cat <<EOF\nhello $name\nEOF\n""",
+    "multiline function and return": """f() {
+        local value=inner
+        if true; then printf '<%s>' "$value"; return 7; fi
+        printf bad
+    }
+    value=outer; f; printf ':%s:%s' "$?" "$value" """,
+    "multiline substitution and heredoc": """value=hello
+printf '<%s>' "$(cat <<EOF
+$value some "quotes"
+EOF
+)"
+""",
+    "nested default substitution": """value=yes; printf '<%s>' "${value:-$(echo bad >&2)}" "${missing:-$(printf 'two words')}" """,
+    "subshell in command substitution": """printf '<%s>' "$( (printf one); printf two )" """,
+    "arithmetic loop and assignment": """for ((i=0; i<3; i++)); do printf "%s" "$i"; done; printf ':%s:%s' "$((i++))" "$i" """,
+    "lexical glob quoting": """touch 'a*1.txt' abc.txt .hidden.txt; printf '<%s>' 'a*'?.txt *.txt""",
+    "pattern suffix removal and quoted pattern": """value=a.b.c; printf '<%s>' "${value%.*}" "${value%%.*}"; [[ 'two words' == two* && 'two words' != "two*" ]] && printf yes""",
+    "process substitution for input redirection": """cat < <(printf 'hello\\n')""",
+    "process substitution for output redirection": """printf hello > >(cat)""",
+    "no implicit parameter splitting": """v='one two'; printf '<%s>' $v "$v" """,
 }
 
 
-def run(command, script):
+def run(command, script, *, native=False):
     with tempfile.TemporaryDirectory(prefix="zrun-zsh-compat-") as root:
         result = subprocess.run(
             [*command, "-c", script, "fixture", "a b", "c"],
             cwd=root,
-            env=dict(PATH="/usr/bin:/bin", LC_ALL="C", HOME=root, ZDOTDIR=root, ZRUN_NO_RC="1"),
+            env=dict(PATH="/usr/bin:/bin", LC_ALL="C", HOME=root, ZDOTDIR=root, ZRUN_NO_RC="1", ZRUN_DIALECT="zsh" if native else ""),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
@@ -60,7 +80,7 @@ def main():
     matches = 0
     for name, script in CASES.items():
         reference = run([str(Path(args.zsh).resolve()), "-f"], script)
-        native = run([args.zrun], script)
+        native = run([args.zrun], script, native=True)
         if native == reference:
             matches += 1
         else:
