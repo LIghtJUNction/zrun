@@ -42,6 +42,10 @@ impl State {
             let (name_key, enable_option) = normalized
                 .strip_prefix("no")
                 .map_or((normalized.as_str(), enable), |option| (option, !enable));
+            if normalized == "nomatch" || normalized == "nonomatch" {
+                self.nomatch = (normalized == "nomatch") == enable;
+                continue;
+            }
             match name_key {
                 "allexport" => self.all_export = enable_option,
                 "errexit" => self.errexit = enable_option,

@@ -189,3 +189,53 @@ pub(super) fn extended_binary(
         .map_err(super::error)?
         .ok_or_else(|| super::error(format!("[[: unsupported operator {op}")))
 }
+
+pub(super) fn regex(pattern: &str, input: &str) -> io::Result<Option<Vec<String>>> {
+    let pattern = CString::new(pattern).map_err(|_| super::error("NUL in regular expression"))?;
+    let text = CString::new(input).map_err(|_| super::error("NUL in regular expression input"))?;
+    let mut compiled = std::mem::MaybeUninit::<libc::regex_t>::uninit();
+    // SAFETY: the regex storage is properly aligned and pattern is a C string.
+    let result =
+        unsafe { libc::regcomp(compiled.as_mut_ptr(), pattern.as_ptr(), libc::REG_EXTENDED) };
+    if result != 0 {
+        return Err(super::error("invalid regular expression"));
+    }
+    // SAFETY: regcomp initialized the regex. regexec reads text and writes only
+    // within the supplied matches array. regfree releases the successful compilation.
+    let mut matches = [libc::regmatch_t {
+        rm_so: -1,
+        rm_eo: -1,
+    }; 64];
+    let result = unsafe {
+        let result = libc::regexec(
+            compiled.as_ptr(),
+            text.as_ptr(),
+            matches.len(),
+            matches.as_mut_ptr(),
+            0,
+        );
+        libc::regfree(compiled.as_mut_ptr());
+        result
+    };
+    if result == libc::REG_NOMATCH {
+        return Ok(None);
+    }
+    if result != 0 {
+        return Err(super::error("regular expression matching failed"));
+    }
+    let count = matches
+        .iter()
+        .rposition(|m| m.rm_eo >= 0)
+        .map_or(0, |at| at + 1);
+    Ok(Some(
+        matches[..count]
+            .iter()
+            .map(|m| {
+                input
+                    .get(m.rm_so.max(0) as usize..m.rm_eo.max(0) as usize)
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect(),
+    ))
+}

@@ -1,7 +1,7 @@
 //! Parse the interactive shell's supported grammar without evaluating external shell code.
 mod grammar;
 use super::error;
-pub(super) use grammar::{Action, incomplete, program};
+pub(super) use grammar::{Action, ZshSyntax, incomplete, program};
 use std::io;
 
 #[derive(Debug, Clone)]
@@ -18,16 +18,12 @@ pub(super) enum Part {
         program: Program,
         quoted: bool,
     },
-    Default {
+    Parameter(Box<brush_parser::word::ParameterExpr>, bool),
+    Brace(Vec<Word>),
+    ZshParameter {
+        flags: String,
         name: String,
-        value: Word,
-        if_empty: bool,
         quoted: bool,
-    },
-    Trim {
-        name: String,
-        suffix: String,
-        longest: bool,
     },
 }
 pub(super) type Word = Vec<Part>;
@@ -52,6 +48,7 @@ pub(super) enum Link {
 pub(super) struct Command {
     pub action: Option<Box<Action>>,
     pub negated: bool,
+    pub pipe_stderr: bool,
     pub words: Vec<Word>,
     pub redirects: Vec<(Redirect, Word)>,
 }
@@ -65,11 +62,132 @@ pub(super) fn identifier(s: &str) -> bool {
 }
 
 pub(super) fn parse_word(source: &str) -> io::Result<Word> {
+    let options = brush_parser::ParserOptions::default();
+    if source.contains('{')
+        && let Some(braces) = brush_parser::word::parse_brace_expansions(source, &options)
+            .map_err(|err| error(err.to_string()))?
+    {
+        return Ok(vec![Part::Brace(
+            brace_words(braces)?
+                .into_iter()
+                .map(|word| parse_basic_word(&word))
+                .collect::<io::Result<_>>()?,
+        )]);
+    }
+    parse_basic_word(source)
+}
+
+fn parse_basic_word(source: &str) -> io::Result<Word> {
     let pieces = brush_parser::word::parse(source, &brush_parser::ParserOptions::default())
         .map_err(|err| error(format!("invalid shell word: {err}")))?;
     let mut word = Vec::new();
     lower_pieces(source, pieces, false, &mut word)?;
     Ok(word)
+}
+
+fn append_text(word: &mut Word, mut value: &str, quoted: bool, zsh_flags: bool) {
+    let literal = if quoted { text } else { unquoted };
+    if zsh_flags {
+        while let Some(at) = value.find("${(") {
+            let flags_start = at + 3;
+            let Some((flags, body)) = value[flags_start..].split_once(')') else {
+                break;
+            };
+            let Some((name, tail)) = body.split_once('}') else {
+                break;
+            };
+            if !identifier(name) {
+                break;
+            }
+            literal(word, &value[..at]);
+            word.push(Part::ZshParameter {
+                flags: flags.to_owned(),
+                name: name.to_owned(),
+                quoted,
+            });
+            value = tail;
+        }
+    }
+    if !value.is_empty() {
+        literal(word, value);
+    }
+}
+
+fn brace_words(pieces: Vec<brush_parser::word::BraceExpressionOrText>) -> io::Result<Vec<String>> {
+    use brush_parser::word::{BraceExpressionMember as Member, BraceExpressionOrText as Piece};
+    const MAX_EXPANSIONS: usize = 4096;
+    let mut words = vec![String::new()];
+    for piece in pieces {
+        let suffixes = match piece {
+            Piece::Text(text) => vec![text],
+            Piece::Expr(members) => {
+                let mut expanded = Vec::new();
+                for member in members {
+                    let (start, end, increment, width, chars) = match member {
+                        Member::Child(child) => {
+                            expanded.extend(brace_words(child)?);
+                            if expanded.len() > MAX_EXPANSIONS {
+                                return Err(error("brace expansion limit reached"));
+                            }
+                            continue;
+                        }
+                        Member::NumberSequence {
+                            start,
+                            end,
+                            increment,
+                            zero_padded_width,
+                        } => (start, end, increment, zero_padded_width.unwrap_or(0), false),
+                        Member::CharSequence {
+                            start,
+                            end,
+                            increment,
+                        } => (
+                            i64::from(u32::from(start)),
+                            i64::from(u32::from(end)),
+                            increment,
+                            0,
+                            true,
+                        ),
+                    };
+                    let increment = increment.saturating_abs().max(1);
+                    let direction = if start <= end { increment } else { -increment };
+                    let mut at = start;
+                    loop {
+                        if expanded.len() == MAX_EXPANSIONS {
+                            return Err(error("brace expansion limit reached"));
+                        }
+                        if chars {
+                            if let Some(c) = u32::try_from(at).ok().and_then(char::from_u32) {
+                                expanded.push(c.to_string());
+                            }
+                        } else {
+                            expanded.push(format!("{at:0width$}"));
+                        }
+                        let Some(next) = at.checked_add(direction) else {
+                            break;
+                        };
+                        if direction > 0 && next > end || direction < 0 && next < end {
+                            break;
+                        }
+                        at = next;
+                    }
+                }
+                expanded
+            }
+        };
+        if words.len().saturating_mul(suffixes.len()) > MAX_EXPANSIONS {
+            return Err(error("brace expansion limit reached"));
+        }
+        words = words
+            .into_iter()
+            .flat_map(|prefix| {
+                suffixes
+                    .iter()
+                    .map(move |suffix| format!("{prefix}{suffix}"))
+            })
+            .collect();
+    }
+    Ok(words)
 }
 
 fn heredoc_word(source: &str) -> io::Result<Word> {
@@ -111,16 +229,26 @@ fn lower_pieces(
     quoted: bool,
     word: &mut Word,
 ) -> io::Result<()> {
-    use brush_parser::word::{Parameter, ParameterExpr, ParameterTestType, WordPiece::*};
+    use brush_parser::word::{Parameter, ParameterExpr, WordPiece::*};
+    let zsh_flags = source.contains("${(")
+        && std::env::var_os("ZRUN_DIALECT").is_some_and(|mode| mode == "zsh");
     let mut pieces = pieces.into_iter().peekable();
     while let Some(piece) = pieces.next() {
         match piece.piece {
-            Text(value) => {
-                if quoted {
-                    text(word, &value);
-                } else {
-                    unquoted(word, &value);
+            Text(mut value) => {
+                if zsh_flags {
+                    let mut end = piece.end_index;
+                    while pieces.peek().is_some_and(|next| {
+                        matches!(next.piece, Text(_)) && next.start_index == end
+                    }) {
+                        let next = pieces.next().expect("text piece was just peeked");
+                        end = next.end_index;
+                        if let Text(text) = next.piece {
+                            value.push_str(&text);
+                        }
+                    }
                 }
+                append_text(word, &value, quoted, zsh_flags);
             }
             SingleQuotedText(value) => text(word, &value),
             AnsiCQuotedText(value) => text(word, &super::output::ansi_c_quote(&value)),
@@ -193,46 +321,14 @@ fn lower_pieces(
                         _ => word.push(Part::Var(parameter_key(&parameter), quoted)),
                     }
                 }
-                ParameterExpr::UseDefaultValues {
-                    parameter,
-                    indirect: false,
-                    test_type,
-                    default_value,
-                } => {
-                    word.push(Part::Default {
-                        name: parameter_key(&parameter),
-                        value: parse_word(default_value.as_deref().unwrap_or_default())?,
-                        if_empty: matches!(test_type, ParameterTestType::UnsetOrNull),
-                        quoted,
-                    });
-                }
-                ParameterExpr::RemoveSmallestSuffixPattern {
-                    parameter,
-                    indirect: false,
-                    pattern,
-                }
-                | ParameterExpr::RemoveLargestSuffixPattern {
-                    parameter,
-                    indirect: false,
-                    pattern,
-                } => {
-                    let raw = source
-                        .get(piece.start_index..piece.end_index)
-                        .unwrap_or_default();
-                    word.push(Part::Trim {
-                        name: parameter_key(&parameter),
-                        suffix: pattern.unwrap_or_default(),
-                        longest: raw.contains("%%"),
-                    });
-                }
-                _ => return Err(error("unsupported parameter expansion")),
+                other => word.push(Part::Parameter(Box::new(other), quoted)),
             },
         }
     }
     Ok(())
 }
 
-fn parameter_key(parameter: &brush_parser::word::Parameter) -> String {
+pub(super) fn parameter_key(parameter: &brush_parser::word::Parameter) -> String {
     use brush_parser::word::Parameter;
     match parameter {
         Parameter::Named(name) => name.clone(),

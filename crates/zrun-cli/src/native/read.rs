@@ -56,7 +56,7 @@ impl Drop for InterruptGuard<'_> {
 }
 
 pub(super) struct Outcome<'a> {
-    pub assignment: Option<(&'a str, String)>,
+    pub assignment: Option<(&'a str, String, bool)>,
     pub status: u8,
 }
 
@@ -67,7 +67,7 @@ pub(super) fn line<'a>(
     signal: Option<&Interrupt>,
 ) -> io::Result<Outcome<'a>> {
     let mut args = args.iter().map(String::as_str).peekable();
-    let (mut raw, mut silent, mut prompt) = (false, false, None);
+    let (mut raw, mut silent, mut prompt, mut array) = (false, false, None, None);
     while let Some(option) = args.next_if(|arg| arg.starts_with('-') && arg.len() > 1) {
         if option == "--" {
             break;
@@ -76,21 +76,26 @@ pub(super) fn line<'a>(
             match flag {
                 'r' => raw = true,
                 's' => silent = true,
-                'p' => {
+                'p' | 'a' => {
                     let attached = &option[offset + 2..];
-                    prompt = Some(if attached.is_empty() {
+                    let argument = if attached.is_empty() {
                         args.next()
-                            .ok_or_else(|| error("read: -p needs a prompt"))?
+                            .ok_or_else(|| error(format!("read: -{flag} needs an argument")))?
                     } else {
                         attached
-                    });
+                    };
+                    if flag == 'p' {
+                        prompt = Some(argument);
+                    } else {
+                        array = Some(argument);
+                    }
                     break;
                 }
                 _ => return Err(error("usage: read [-rs] [-p PROMPT] [NAME]")),
             }
         }
     }
-    let name = args.next().unwrap_or("REPLY");
+    let name = array.or_else(|| args.next()).unwrap_or("REPLY");
     if !syntax::identifier(name) || args.next().is_some() {
         return Err(error("read: expected one variable name"));
     }
@@ -157,7 +162,7 @@ pub(super) fn line<'a>(
     };
     let value = String::from_utf8(bytes).map_err(|_| error("read: input is not UTF-8"))?;
     Ok(Outcome {
-        assignment: Some((name, value)),
+        assignment: Some((name, value, array.is_some())),
         status,
     })
 }

@@ -100,9 +100,9 @@ enum Line {
 const BUILTINS: &[&str] = &[
     ".", "eval", "return", "source", ":", "[", "test", "ai", "alias", "async", "await", "builtin",
     "bye", "cd", "chdir", "dirs", "popd", "pushd", "command", "exec", "exit", "export", "false",
-    "declare", "local", "break", "continue", "wait", "trap", "shopt", "echo", "print", "printf",
-    "pwd", "read", "readonly", "set", "setopt", "shift", "shell", "typeset", "true", "type",
-    "unalias", "unset", "unsetopt", "whence", "where", "which", "zsh-call",
+    "declare", "local", "break", "continue", "wait", "jobs", "trap", "shopt", "echo", "print",
+    "printf", "pwd", "read", "readonly", "set", "setopt", "shift", "shell", "typeset", "true",
+    "type", "unalias", "unset", "unsetopt", "whence", "where", "which", "zsh-call",
 ];
 
 struct Session {
@@ -203,6 +203,7 @@ impl Session {
                 let cmd = syntax::Command {
                     action: None,
                     negated: false,
+                    pipe_stderr: false,
                     words: [
                         crate::shell()?.to_string_lossy().to_string(),
                         "-c".into(),
@@ -335,7 +336,17 @@ impl Session {
     fn input(&mut self, input: impl BufRead, tty: bool) -> io::Result<()> {
         stream_commands(input, |source, number| {
             self.state.line_number = number;
-            self.line(source, tty, None)?;
+            if let Err(error) = self.line(source, tty, None) {
+                if let Some(syntax) = error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<syntax::ZshSyntax>())
+                {
+                    eprintln!("zsh:{}: {syntax}", number + syntax.line.saturating_sub(1));
+                    self.state.exit = Some(1);
+                } else {
+                    return Err(error);
+                }
+            }
             Ok(self.state.exit.is_none())
         })
     }

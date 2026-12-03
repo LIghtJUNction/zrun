@@ -1,10 +1,11 @@
-use super::{Control, Program, State, Streams, error, execute};
+use super::{Control, Interrupt, Program, State, Streams, error, execute};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io,
+    io::{self, Write},
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
 
 struct Job {
@@ -53,6 +54,46 @@ impl Jobs {
             let _ = previous.worker.join();
         }
         Ok(id)
+    }
+
+    pub(super) fn list(&self, out: &mut File) -> io::Result<()> {
+        let jobs = self.0.lock().unwrap();
+        for (index, job) in jobs.values().enumerate() {
+            let status = if job.worker.is_finished() {
+                "Done"
+            } else {
+                "Running"
+            };
+            writeln!(out, "[{}]  {status}", index + 1)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait_next(&self, signal: Option<&Interrupt>) -> io::Result<u8> {
+        loop {
+            let done = {
+                let mut jobs = self.0.lock().unwrap();
+                if jobs.is_empty() {
+                    return Ok(127);
+                }
+                let id = jobs
+                    .iter()
+                    .find_map(|(&id, job)| job.worker.is_finished().then_some(id));
+                id.and_then(|id| jobs.remove(&id))
+            };
+            if let Some(job) = done {
+                return job
+                    .worker
+                    .join()
+                    .map_err(|_| error("background worker failed"));
+            }
+            if let Some(signal) = signal
+                && signal.take()?
+            {
+                return Ok(130);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(super) fn wait(&self, args: &[String]) -> io::Result<u8> {

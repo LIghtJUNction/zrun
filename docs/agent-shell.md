@@ -30,7 +30,7 @@ await first
 
 默认数组下标从 0 开始，未引用的普通参数按 `IFS` 分割。启动 zrun 前设置 `ZRUN_DIALECT=zsh`，数组下标从 1 开始，普通参数默认保留为一个字段。两种模式都在 zrun 内执行。仓库的 `scripts/check-bash-compat.py` 和 `scripts/check-zsh-compat.py` 用实际 Bash 和 Zsh 比较退出码和输出。
 
-命令替换中的 `case` 分支目前需要完整括号，例如 `$(case "$value" in (foo) printf ok;; esac)`。
+原生参数展开支持长度、切片、模式裁剪、替换和条件赋值。Bash 和 Zsh 的可见差异用 `scripts/check-shell-audit.py` 对照输出、错误输出和退出码。Zsh 模式也支持 `repeat`、`always` 以及 `${(U)name}`、`${(j.:.)array}` 等参数旗标。
 
 需要指定外部解释器时，可以用 `zrun --shell -c '…'`，或在 zrun 提示符输入 `shell -- 命令`。外部解释器路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
 

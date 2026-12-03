@@ -13,36 +13,43 @@ pub(super) fn evaluate(state: &mut State, expr: &Expr) -> io::Result<i64> {
     eval(state, expr, 0)
 }
 
-fn read_target(state: &mut State, target: &ArithmeticTarget, depth: usize) -> io::Result<i64> {
-    let value = match target {
-        ArithmeticTarget::Variable(name) => state.expand(name)?,
-        ArithmeticTarget::ArrayElement(name, index) => {
-            let index = eval(state, index, depth)?.to_string();
-            state.array_element(name, &index).unwrap_or_default()
-        }
-    };
-    if value.trim().is_empty() {
-        Ok(0)
-    } else {
-        eval(state, &parse(&value)?, depth)
-    }
+struct Lvalue<'a> {
+    name: &'a str,
+    index: Option<i64>,
 }
 
-fn write_target(
-    state: &mut State,
-    target: &ArithmeticTarget,
-    value: i64,
-    depth: usize,
-) -> io::Result<()> {
-    match target {
-        ArithmeticTarget::Variable(name) => state.assign(name, value.to_string(), false),
-        ArithmeticTarget::ArrayElement(name, index) => {
-            let index = eval(state, index, depth)?;
-            state.assign_array_element(name, index, value.to_string())
+impl<'a> Lvalue<'a> {
+    fn resolve(state: &mut State, target: &'a ArithmeticTarget, depth: usize) -> io::Result<Self> {
+        let (name, index) = match target {
+            ArithmeticTarget::Variable(name) => (name, None),
+            ArithmeticTarget::ArrayElement(name, index) => (name, Some(eval(state, index, depth)?)),
+        };
+        Ok(Self { name, index })
+    }
+
+    fn read(&self, state: &mut State, depth: usize) -> io::Result<i64> {
+        let value = if let Some(index) = self.index {
+            state
+                .array_element(self.name, &index.to_string())
+                .unwrap_or_default()
+        } else {
+            state.expand(self.name)?
+        };
+        if value.trim().is_empty() {
+            Ok(0)
+        } else {
+            eval(state, &parse(&value)?, depth)
+        }
+    }
+
+    fn write(&self, state: &mut State, value: i64) -> io::Result<()> {
+        if let Some(index) = self.index {
+            state.assign_array_element(self.name, index, value.to_string())
+        } else {
+            state.assign(self.name, value.to_string(), false)
         }
     }
 }
-
 fn eval(state: &mut State, expr: &Expr, depth: usize) -> io::Result<i64> {
     if depth >= 80 {
         return Err(error("arithmetic recursion limit reached"));
@@ -50,7 +57,7 @@ fn eval(state: &mut State, expr: &Expr, depth: usize) -> io::Result<i64> {
     let next = depth + 1;
     Ok(match expr {
         Expr::Literal(value) => *value,
-        Expr::Reference(target) => read_target(state, target, next)?,
+        Expr::Reference(target) => Lvalue::resolve(state, target, next)?.read(state, next)?,
         Expr::UnaryOp(op, operand) => {
             let operand = eval(state, operand, next)?;
             match op {
@@ -78,18 +85,20 @@ fn eval(state: &mut State, expr: &Expr, depth: usize) -> io::Result<i64> {
         }
         Expr::Assignment(target, value) => {
             let value = eval(state, value, next)?;
-            write_target(state, target, value, next)?;
+            Lvalue::resolve(state, target, next)?.write(state, value)?;
             value
         }
         Expr::BinaryAssignment(op, target, right) => {
-            let before = read_target(state, target, next)?;
+            let target = Lvalue::resolve(state, target, next)?;
+            let before = target.read(state, next)?;
             let right = eval(state, right, next)?;
             let value = binary(*op, before, right)?;
-            write_target(state, target, value, next)?;
+            target.write(state, value)?;
             value
         }
         Expr::UnaryAssignment(op, target) => {
-            let before = read_target(state, target, next)?;
+            let target = Lvalue::resolve(state, target, next)?;
+            let before = target.read(state, next)?;
             let (delta, postfix) = match op {
                 UnaryAssignmentOperator::PrefixIncrement => (1, false),
                 UnaryAssignmentOperator::PrefixDecrement => (-1, false),
@@ -97,7 +106,7 @@ fn eval(state: &mut State, expr: &Expr, depth: usize) -> io::Result<i64> {
                 UnaryAssignmentOperator::PostfixDecrement => (-1, true),
             };
             let after = before.wrapping_add(delta);
-            write_target(state, target, after, next)?;
+            target.write(state, after)?;
             if postfix { before } else { after }
         }
     })

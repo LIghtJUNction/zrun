@@ -60,12 +60,16 @@ impl Fields {
         self.current.get_or_insert_with(String::new).push_str(text);
     }
 
-    pub(super) fn split(&mut self, text: &str, ifs: &str) {
+    pub(super) fn split(&mut self, text: &str, ifs: &str, pathname: bool) {
         let is_space = |c| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
         let mut chars = text.chars().peekable();
         while let Some(c) = chars.next() {
             if !ifs.contains(c) {
-                self.current.get_or_insert_with(String::new).push(c);
+                let field = self.current.get_or_insert_with(String::new);
+                if pathname && c == '\\' {
+                    field.push(c);
+                }
+                field.push(c);
                 continue;
             }
             let mut non_space_separator = !is_space(c);

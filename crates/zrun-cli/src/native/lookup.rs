@@ -119,6 +119,18 @@ pub(super) fn describe(state: &State, argv: &[String], streams: &mut Streams) ->
                     continue;
                 }
             }
+            if state.functions.contains_key(name) {
+                found = true;
+                match format {
+                    Format::Verbose => writeln!(streams.out, "{name} is a function")?,
+                    Format::Csh => writeln!(streams.out, "{name}: shell function")?,
+                    Format::Kind => writeln!(streams.out, "{name}: function")?,
+                    Format::Command | Format::Plain => writeln!(streams.out, "{name}")?,
+                }
+                if !all {
+                    continue;
+                }
+            }
             if BUILTINS.contains(&name.as_str()) {
                 found = true;
                 match format {

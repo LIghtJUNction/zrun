@@ -92,6 +92,43 @@ impl Context<'_> {
         use syntax::Action::*;
         match action {
             Block(body) => Ok(self.program(state, body)),
+            Repeat(word, body) => {
+                if !state.zsh_dialect {
+                    return Err(error("repeat requires ZRUN_DIALECT=zsh"));
+                }
+                let count = self.scalar(state, word)?;
+                let count = arithmetic::evaluate(state, &arithmetic::parse(&count)?)?;
+                state.loop_depth += 1;
+                let result = (|| {
+                    let mut status = 0;
+                    for _ in 0..count {
+                        self.control.check()?;
+                        status = self.program(state, body);
+                        if state.loop_stops() {
+                            break;
+                        }
+                    }
+                    Ok(status)
+                })();
+                state.loop_depth -= 1;
+                result
+            }
+            Always(body, cleanup) => {
+                if !state.zsh_dialect {
+                    return Err(error("always requires ZRUN_DIALECT=zsh"));
+                }
+                let status = self.program(state, body);
+                let exit = state.exit.take();
+                let returned = state.returning.take();
+                let loop_control = state.loop_control.take();
+                let interrupted = std::mem::take(&mut state.interrupted);
+                self.program(state, cleanup);
+                state.exit = state.exit.or(exit);
+                state.returning = state.returning.or(returned);
+                state.loop_control = state.loop_control.or(loop_control);
+                state.interrupted |= interrupted;
+                Ok(status)
+            }
             Subshell(body) => {
                 let mut child = state.clone();
                 child.terminal_handoff = None;
@@ -242,17 +279,60 @@ impl Context<'_> {
             Test(expr) => self.test(state, expr).map(|success| u8::from(!success)),
             Arithmetic(source) => arithmetic::evaluate(state, &arithmetic::parse(source)?)
                 .map(|number| u8::from(number == 0)),
-            Array(name, elements) => {
+            Array {
+                name,
+                elements,
+                append,
+            } => {
                 if state.readonly.contains(name) {
                     return Err(error(format!("{name}: readonly variable")));
                 }
-                let mut values = Vec::new();
-                for element in elements {
-                    values.extend(self.expand(state, element, true)?);
+                let base = i64::from(state.zsh_dialect);
+                let mut values = if *append {
+                    state.arrays.get(name).cloned().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut next = values.len();
+                for (index, element) in elements {
+                    if let Some(index) = index {
+                        let index = arithmetic::evaluate(state, &arithmetic::parse(index)?)? - base;
+                        next = usize::try_from(index)
+                            .ok()
+                            .filter(|&index| index < 65_536)
+                            .ok_or_else(|| error("array index out of range"))?;
+                    }
+                    for value in self.expand(state, element, true)? {
+                        if next >= 65_536 {
+                            return Err(error("array index out of range"));
+                        }
+                        if values.len() <= next {
+                            values.resize_with(next + 1, String::new);
+                        }
+                        values[next] = value;
+                        next += 1;
+                    }
                 }
                 state.arrays.insert(name.clone(), values);
                 state.locals.remove(name);
                 state.env.remove(OsStr::new(name));
+                Ok(0)
+            }
+            ArrayElement {
+                name,
+                index,
+                value,
+                append,
+            } => {
+                let index = arithmetic::evaluate(state, &arithmetic::parse(index)?)?;
+                let mut value = self.scalar(state, value)?;
+                if *append {
+                    let old = state
+                        .array_element(name, &index.to_string())
+                        .unwrap_or_default();
+                    value.insert_str(0, &old);
+                }
+                state.assign_array_element(name, index, value)?;
                 Ok(0)
             }
             Background(body) => {
@@ -287,6 +367,12 @@ impl Context<'_> {
             Parenthesized(expr) => self.test(state, expr),
             UnaryTest(predicate, word) => {
                 let value = self.scalar(state, &syntax::parse_word(&word.value)?)?;
+                if matches!(
+                    predicate,
+                    brush_parser::ast::UnaryPredicate::ShellVariableIsSetAndAssigned
+                ) {
+                    return Ok(state.value(&value).is_some());
+                }
                 super::super::condition::extended_unary(&state.cwd, &predicate.to_string(), &value)
             }
             BinaryTest(predicate, lhs, rhs) => {
@@ -297,6 +383,17 @@ impl Context<'_> {
                     }
                     BinaryPredicate::StringDoesNotExactlyMatchPattern => {
                         self.pattern(state, &rhs.value, &value).map(|v| !v)
+                    }
+                    BinaryPredicate::StringMatchesRegex => {
+                        let pattern = self.scalar(state, &syntax::parse_word(&rhs.value)?)?;
+                        let captures = super::super::condition::regex(&pattern, &value)?;
+                        let matched = captures.is_some();
+                        if !state.zsh_dialect {
+                            state
+                                .arrays
+                                .insert("BASH_REMATCH".into(), captures.unwrap_or_default());
+                        }
+                        Ok(matched)
                     }
                     _ => {
                         let rhs = self.scalar(state, &syntax::parse_word(&rhs.value)?)?;
