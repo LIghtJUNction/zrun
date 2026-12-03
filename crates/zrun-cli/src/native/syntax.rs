@@ -6,6 +6,10 @@ use std::io;
 pub(super) enum Part {
     Text(String),
     Var(String),
+    Substitution {
+        program: Program,
+        quoted: bool,
+    },
     Default {
         name: String,
         value: String,
@@ -128,11 +132,6 @@ fn variable(chars: &[char], at: &mut usize, word: &mut Word) -> io::Result<()> {
             word.push(braced_parameter(&s)?);
             return Ok(());
         }
-        Some('(') => {
-            return Err(error(
-                "command substitution requires the explicit shell command",
-            ));
-        }
         Some(c) if c.is_ascii_alphabetic() || *c == '_' => {
             while chars
                 .get(*at)
@@ -150,9 +149,50 @@ fn variable(chars: &[char], at: &mut usize, word: &mut Word) -> io::Result<()> {
     word.push(Part::Var(name));
     Ok(())
 }
-fn lex(line: &str) -> io::Result<Vec<Token>> {
-    let chars: Vec<_> = line.chars().collect();
-    let mut i = 0;
+const MAX_SUBSTITUTION_DEPTH: usize = 32;
+
+fn substitution(chars: &[char], at: &mut usize, depth: usize) -> io::Result<Program> {
+    if depth >= MAX_SUBSTITUTION_DEPTH {
+        return Err(error("command substitution nesting limit reached"));
+    }
+    let tokens = if chars[*at] == '$' {
+        *at += 2;
+        if chars.get(*at) == Some(&'(') {
+            return Err(error("arithmetic expansion is unsupported"));
+        }
+        lex(chars, at, depth + 1, true)?
+    } else {
+        *at += 1;
+        let mut body = Vec::new();
+        loop {
+            let c = *chars
+                .get(*at)
+                .ok_or_else(|| error("unclosed backtick substitution"))?;
+            *at += 1;
+            match c {
+                '`' => break,
+                '\\' if chars
+                    .get(*at)
+                    .is_some_and(|c| matches!(c, '$' | '`' | '\\')) =>
+                {
+                    body.push(chars[*at]);
+                    *at += 1;
+                }
+                _ => body.push(c),
+            }
+        }
+        lex(&body, &mut 0, depth + 1, false)?
+    };
+    parse_tokens(tokens)
+}
+
+fn lex(
+    chars: &[char],
+    at: &mut usize,
+    depth: usize,
+    substitution_body: bool,
+) -> io::Result<Vec<Token>> {
+    let mut i = *at;
     let mut tokens = Vec::new();
     let mut word: Word = Vec::new();
     let mut inside = false;
@@ -177,8 +217,19 @@ fn lex(line: &str) -> io::Result<Vec<Token>> {
             inside = true;
             continue;
         }
+        if quote != Some('\'') && (c == '`' || c == '$' && chars.get(i) == Some(&'(')) {
+            let mut start = i - 1;
+            let program = substitution(chars, &mut start, depth)?;
+            i = start;
+            word.push(Part::Substitution {
+                program,
+                quoted: quote.is_some(),
+            });
+            inside = true;
+            continue;
+        }
         if quote != Some('\'') && c == '$' {
-            variable(&chars, &mut i, &mut word)?;
+            variable(chars, &mut i, &mut word)?;
             inside = true;
             continue;
         }
@@ -188,16 +239,28 @@ fn lex(line: &str) -> io::Result<Vec<Token>> {
         }
         if matches!(c, '\'' | '"') {
             quote = Some(c);
+            if chars.get(i) == Some(&c) {
+                word.push(Part::Text(String::new()));
+            }
             inside = true;
             continue;
         }
         if !inside && c == '#' {
             break;
         }
-        if c == '`' {
-            return Err(error(
-                "backtick substitution requires the explicit shell command",
-            ));
+        if substitution_body {
+            if c == ')' {
+                if inside {
+                    tokens.push(Token::Word(word));
+                }
+                *at = i;
+                return Ok(tokens);
+            }
+            if c == '(' {
+                return Err(error(
+                    "subshell grouping in command substitution is unsupported",
+                ));
+            }
         }
         let c = if !inside
             && ((c == '1' && chars.get(i) == Some(&'>'))
@@ -268,13 +331,21 @@ fn lex(line: &str) -> io::Result<Vec<Token>> {
     if quote.is_some() {
         return Err(error("unclosed quote"));
     }
+    if substitution_body {
+        return Err(error("unclosed command substitution"));
+    }
     if inside {
         tokens.push(Token::Word(word));
     }
     Ok(tokens)
 }
 pub(super) fn parse(line: &str) -> io::Result<Program> {
-    let mut tokens = lex(line)?.into_iter().peekable();
+    let chars: Vec<_> = line.chars().collect();
+    parse_tokens(lex(&chars, &mut 0, 0, false)?)
+}
+
+fn parse_tokens(tokens: Vec<Token>) -> io::Result<Program> {
+    let mut tokens = tokens.into_iter().peekable();
     let mut result = Vec::new();
     let mut link = Link::Always;
     while tokens.peek().is_some() {
@@ -346,13 +417,28 @@ pub(super) fn statements(line: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut quote = None;
     let mut escaped = false;
-    for (i, c) in line.char_indices() {
+    let mut chars = line.char_indices().enumerate().peekable();
+    let mut source = None;
+    while let Some((index, (i, c))) = chars.next() {
         if escaped {
             escaped = false;
             continue;
         }
         if c == '\\' && quote != Some('\'') {
             escaped = true;
+            continue;
+        }
+        if quote != Some('\'')
+            && (c == '`' || c == '$' && chars.peek().is_some_and(|&(_, (_, c))| c == '('))
+        {
+            let source = source.get_or_insert_with(|| line.chars().collect::<Vec<_>>());
+            let mut end = index;
+            if substitution(source, &mut end, 0).is_err() {
+                break;
+            }
+            for _ in index + 1..end {
+                chars.next();
+            }
             continue;
         }
         if let Some(q) = quote {

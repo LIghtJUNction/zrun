@@ -41,7 +41,7 @@ impl State {
                     continue;
                 }
                 result = execute(self, &program, streams, control, tty, signal);
-                if self.returning.is_some() || self.exit.is_some() {
+                if self.returning.is_some() || self.exit.is_some() || self.interrupted {
                     return Ok(false);
                 }
             }

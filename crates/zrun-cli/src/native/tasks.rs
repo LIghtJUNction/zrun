@@ -30,7 +30,7 @@ pub(super) struct Tasks {
     sender: mpsc::Sender<(String, io::Result<Output>)>,
     receiver: mpsc::Receiver<(String, io::Result<Output>)>,
 }
-fn capture(mut input: io::PipeReader) -> io::Result<(Vec<u8>, bool)> {
+pub(super) fn capture(mut input: io::PipeReader) -> io::Result<(Vec<u8>, bool)> {
     let mut output = Vec::new();
     let mut buffer = [0; 8192];
     let mut truncated = false;

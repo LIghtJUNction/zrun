@@ -1,11 +1,13 @@
 mod directories;
 mod parameters;
 mod script;
+mod substitution;
 use super::{
     Interrupt, error, read,
     syntax::{self, Link, Part, Program, Redirect, Word},
 };
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
@@ -35,6 +37,7 @@ pub(super) struct State {
     pub(super) line_number: usize,
     pub(super) aliases: BTreeMap<String, (String, Vec<Word>)>,
     pub status: u8,
+    pub(super) interrupted: bool,
     pub exit: Option<u8>,
     returning: Option<u8>,
     source_depth: usize,
@@ -74,6 +77,7 @@ impl State {
             expansion_exit: Some(1),
             line_number: 1,
             status: 0,
+            interrupted: false,
             exit: None,
             returning: None,
             source_depth: 0,
@@ -117,27 +121,51 @@ impl State {
             None => Ok(String::new()),
         }
     }
-    fn word(&self, word: &Word) -> io::Result<String> {
-        let mut expanded = String::new();
+    fn word(
+        &self,
+        word: &Word,
+        split_substitutions: bool,
+        substitution_status: &Cell<Option<u8>>,
+        mut substitute: impl FnMut(&Program) -> io::Result<String>,
+    ) -> io::Result<Vec<String>> {
+        let mut fields = substitution::Fields::default();
+        let expanded_value = |name: &str| {
+            if name == "?"
+                && let Some(status) = substitution_status.get()
+            {
+                return Some(status.to_string());
+            }
+            self.value(name)
+        };
+        let expand = |name: &str| expanded_value(name).map_or_else(|| self.expand(name), Ok);
         for part in word {
             match part {
-                Part::Text(text) => expanded.push_str(text),
-                Part::Var(name) => expanded.push_str(&self.expand(name)?),
+                Part::Text(text) => fields.literal(text),
+                Part::Var(name) => fields.literal(&expand(name)?),
                 Part::Default {
                     name,
                     value,
                     if_empty,
                 } => {
-                    let found = self.value(name).filter(|v| !if_empty || !v.is_empty());
-                    expanded.push_str(found.as_deref().unwrap_or(value));
+                    let found = expanded_value(name).filter(|v| !if_empty || !v.is_empty());
+                    fields.literal(found.as_deref().unwrap_or(value));
                 }
                 Part::Trim { name, suffix } => {
-                    let value = self.expand(name)?;
-                    expanded.push_str(value.strip_suffix(suffix).unwrap_or(&value));
+                    let value = expand(name)?;
+                    fields.literal(value.strip_suffix(suffix).unwrap_or(&value));
+                }
+                Part::Substitution { program, quoted } => {
+                    let text = substitute(program)?;
+                    if split_substitutions && !quoted {
+                        let ifs = self.value("IFS");
+                        fields.split(&text, ifs.as_deref().unwrap_or(" \t\n"));
+                    } else {
+                        fields.literal(&text);
+                    }
                 }
             }
         }
-        Ok(expanded)
+        Ok(fields.finish(word.is_empty()))
     }
     fn report_unbound(&self, error: &io::Error, err: &File) -> io::Result<()> {
         writeln!(
@@ -183,12 +211,17 @@ impl State {
         if command.negated || !command.redirects.is_empty() {
             return Ok(false);
         }
-        let Ok(name) = self.word(first) else {
+        let Ok(names) = self.word(first, false, &Cell::new(None), |_| {
+            Err(error("dynamic command name"))
+        }) else {
+            return Ok(false);
+        };
+        let [name] = names.as_slice() else {
             return Ok(false);
         };
         if name.is_empty()
             || super::BUILTINS.contains(&name.as_str())
-            || self.aliases.contains_key(&name)
+            || self.aliases.contains_key(name)
             || name
                 .split_once('=')
                 .is_some_and(|(key, _)| syntax::identifier(key))
@@ -215,7 +248,7 @@ impl State {
         if !directory.is_dir() {
             return Ok(false);
         }
-        if super::lookup::paths(self, &name, false).next().is_some() {
+        if super::lookup::paths(self, name, false).next().is_some() {
             return Ok(false);
         }
         self.change_directory(&directory)?;
@@ -403,7 +436,7 @@ impl Streams {
 
 #[derive(Default)]
 pub(super) struct Control {
-    active: Mutex<(bool, i32)>,
+    active: Mutex<(bool, Vec<i32>)>,
     background: bool,
 }
 impl Control {
@@ -416,21 +449,29 @@ impl Control {
     pub fn cancel(&self) {
         let mut c = self.active.lock().unwrap();
         c.0 = true;
-        if c.1 > 0 {
-            signal_group(c.1, libc::SIGKILL);
+        for &group in &c.1 {
+            signal_group(group, libc::SIGKILL);
         }
     }
-    fn active(&self, pid: i32) -> io::Result<()> {
-        let mut c = self.active.lock().unwrap();
-        c.1 = pid;
-        if c.0 {
-            if pid > 0 {
-                signal_group(pid, libc::SIGKILL);
-            }
+    fn check(&self) -> io::Result<()> {
+        if self.active.lock().unwrap().0 {
             Err(io::Error::new(io::ErrorKind::Interrupted, "task cancelled"))
         } else {
             Ok(())
         }
+    }
+    fn register(&self, group: i32) -> io::Result<()> {
+        let mut active = self.active.lock().unwrap();
+        active.1.push(group);
+        if active.0 {
+            signal_group(group, libc::SIGKILL);
+            Err(io::Error::new(io::ErrorKind::Interrupted, "task cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+    fn unregister(&self, group: i32) {
+        self.active.lock().unwrap().1.retain(|&id| id != group);
     }
 }
 fn signal_group(id: i32, sig: i32) {
@@ -471,7 +512,9 @@ impl Drop for Pipeline<'_> {
                 let _ = c.wait();
             }
         }
-        let _ = self.control.active(0);
+        if self.group > 0 {
+            self.control.unregister(self.group);
+        }
         if let Some(group) = self.restore {
             foreground(group);
         }
@@ -496,7 +539,7 @@ fn pipeline(
     tty: bool,
     signal: Option<&Interrupt>,
 ) -> io::Result<u8> {
-    control.active(0)?;
+    control.check()?;
     let mut pipeline = Pipeline {
         children: Vec::new(),
         group: 0,
@@ -522,21 +565,28 @@ fn pipeline(
             input = Some(File::from(OwnedFd::from(r)));
             streams.out = File::from(OwnedFd::from(w));
         }
+        let assignment_word = |word: &Word| match word.first() {
+            Some(Part::Text(prefix)) => prefix
+                .split_once('=')
+                .is_some_and(|(name, _)| syntax::identifier(name)),
+            _ => false,
+        };
         let n = ast
             .words
             .iter()
-            .take_while(|word| {
-                let Some(Part::Text(prefix)) = word.first() else {
-                    return false;
-                };
-                prefix
-                    .split_once('=')
-                    .is_some_and(|(name, _)| syntax::identifier(name))
-            })
+            .take_while(|word| assignment_word(word))
             .count();
+        let substitution_status = Cell::new(None);
         let mut expand = || -> io::Result<Vec<String>> {
-            let mut words = Vec::new();
-            for w in &ast.words {
+            let mut words: Vec<String> = Vec::new();
+            let mut substitute = |program: &Program| {
+                let previous = substitution_status.get().unwrap_or(state.status);
+                let (text, code) =
+                    substitution::run(state, program, previous, base, control, tty, signal)?;
+                substitution_status.set(Some(code));
+                Ok(text)
+            };
+            for w in &ast.words[n..] {
                 if matches!(w.as_slice(), [Part::Var(name)] if name == "@") {
                     words.extend(
                         state
@@ -546,25 +596,52 @@ fn pipeline(
                             .map(|v| v.to_string_lossy().into_owned()),
                     );
                 } else {
-                    words.push(state.word(w)?);
+                    let declaration = words.first().is_some_and(|name| {
+                        matches!(name.as_str(), "export" | "readonly" | "typeset" | "declare")
+                    });
+                    words.extend(state.word(
+                        w,
+                        !declaration || !assignment_word(w),
+                        &substitution_status,
+                        &mut substitute,
+                    )?);
                 }
             }
             // Explicit command/exec bypass aliases. Expand alias arguments before
             // opening any redirection, just like the original command arguments.
-            if let Some(name) = words.get(n)
+            if let Some(name) = words.first()
                 && !matches!(name.as_str(), "command" | "builtin" | "exec")
                 && let Some((_, definition)) = state.aliases.get(name)
             {
-                let expansion = definition
-                    .iter()
-                    .map(|word| state.word(word))
-                    .collect::<io::Result<Vec<_>>>()?;
-                words.splice(n..=n, expansion);
+                let mut expansion = Vec::new();
+                for word in definition {
+                    expansion.extend(state.word(
+                        word,
+                        true,
+                        &substitution_status,
+                        &mut substitute,
+                    )?);
+                }
+                words.splice(..1, expansion);
             }
+            let mut assignments = Vec::with_capacity(n + words.len());
+            for word in &ast.words[..n] {
+                assignments.extend(state.word(
+                    word,
+                    false,
+                    &substitution_status,
+                    &mut substitute,
+                )?);
+            }
+            assignments.append(&mut words);
             for (op, path) in &ast.redirects {
-                streams.redirect(*op, &state.cwd.join(state.word(path)?))?;
+                let paths = state.word(path, true, &substitution_status, &mut substitute)?;
+                let [path] = paths.as_slice() else {
+                    return Err(error("ambiguous redirect"));
+                };
+                streams.redirect(*op, &state.cwd.join(path))?;
             }
-            Ok(words)
+            Ok(assignments)
         };
         let words = match expand() {
             Ok(expanded) => expanded,
@@ -622,7 +699,11 @@ fn pipeline(
             for (k, v) in assignments {
                 state.assign(k, v.into(), false)?;
             }
-            return Ok(0);
+            return Ok(substitution_status.get().unwrap_or(0));
+        }
+        if args.is_empty() {
+            statuses[i] = substitution_status.get().unwrap_or(0);
+            continue;
         }
         // A non-final builtin may fill a pipe before the following command starts.
         // Writers own a private session. The final builtin can update the parent.
@@ -746,7 +827,9 @@ fn pipeline(
         }
         pipeline.children.push((i, child));
         if first {
-            control.active(pipeline.group)?;
+            if owns_group {
+                control.register(pipeline.group)?;
+            }
             if tty {
                 // SAFETY: descriptor 0 is the terminal used for this foreground pipeline.
                 let owner = unsafe { libc::tcgetpgrp(0) };
@@ -767,10 +850,12 @@ fn pipeline(
     for (index, c) in &mut pipeline.children {
         let exit = c.wait()?;
         if pipeline.restore.is_some()
-            && exit.signal().is_some()
-            && let Some(handoff) = &mut state.terminal_handoff
+            && let Some(signal) = exit.signal()
         {
-            handoff.interrupted = true;
+            state.interrupted |= signal == libc::SIGINT;
+            if let Some(handoff) = &mut state.terminal_handoff {
+                handoff.interrupted = true;
+            }
         }
         statuses[*index] = status(exit);
     }
@@ -828,11 +913,22 @@ pub(super) fn execute(
                 state.status = code;
                 return code;
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                state.ignore_errexit = previous;
+                state.status = 130;
+                state.interrupted = true;
+                return 130;
+            }
             Err(e) => {
                 let _ = writeln!(&streams.err, "zrun: {e}");
                 1
             }
         };
+        if state.interrupted {
+            state.ignore_errexit = previous;
+            state.status = 130;
+            break;
+        }
         if negated && state.exit.is_none() {
             state.status = u8::from(state.status == 0);
         }

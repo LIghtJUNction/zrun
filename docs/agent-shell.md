@@ -24,7 +24,9 @@ await first
 例如 `read -rsp 'Password: ' PASSWORD && export PASSWORD`。读取的值不会作为命令进入历史。
 
 
-原生语法支持单双引号、反斜杠转义、变量与位置参数、管道、`&&`、`||` 及常用文件重定向。它按输入行解析；通配符展开、命令替换、函数、循环、多行引号和交互历史尚未实现。可用 `zrun --shell -c '…'` 调用配置的兼容 shell，或在 zrun 提示符输入 `shell -- 命令`。兼容 shell 的路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
+原生语法支持单双引号、反斜杠转义、变量与位置参数、命令替换、管道、`&&`、`||` 及常用文件重定向。它按输入行解析；通配符展开、函数、循环、多行引号和交互历史尚未实现。可用 `zrun --shell -c '…'` 调用配置的兼容 shell，或在 zrun 提示符输入 `shell -- 命令`。兼容 shell 的路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
+
+同一输入行内可用 `$(命令)` 或反引号捕获标准输出。替换复用原生解析器和当前会话的变量及目录，内部状态修改留在替换中。输出末尾的换行会被移除，未引用的输出按 `IFS` 分割，捕获上限为 64 KiB。
 
 命名任务也可通过专用的 `# zrun:1` 文件提交给受管队列。该格式支持显式输入版本、超时及跨客户端复用。命令服务另有 `zrun run`、`zrun batch` 和 MCP 入口。详见[受管脚本语法](native-script.md)。
 

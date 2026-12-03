@@ -127,9 +127,10 @@ impl Session {
         })
     }
     fn line(&mut self, line: &str, tty: bool, signal: Option<&Interrupt>) -> io::Result<()> {
+        self.state.interrupted = false;
         for stmt in syntax::statements(line) {
             self.statement(stmt, tty, signal)?;
-            if self.state.exit.is_some() {
+            if self.state.exit.is_some() || self.state.interrupted {
                 break;
             }
         }

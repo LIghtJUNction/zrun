@@ -51,6 +51,14 @@ with tempfile.TemporaryDirectory() as root:
    time.sleep(.02)
   os.write(fd,b'\x03');expect(b'zrun> ')
   line('echo signal=$?');expect(b'signal=130\r\n');expect(b'zrun> ')
+  line('echo "$(hostname).local"');expect(os.uname().nodename.encode()+b'.local');expect(b'zrun> ')
+  line('echo "$(echo "$(sleep 25; echo missed)"; echo missed)"; echo missed')
+  until=time.monotonic()+5
+  while os.tcgetpgrp(fd)==pid:
+   if time.monotonic()>until:raise AssertionError("substitution never owned foreground")
+   time.sleep(.02)
+  os.write(fd,b'\x03');expect(b'zrun> ')
+  line('echo substitution_signal=$?');expect(b'substitution_signal=130\r\n');expect(b'zrun> ')
   line('stty echo; echo EDITOR_READY');expect(b'EDITOR_READY\r\n');expect(b'zrun> ')
   os.write(fd,b'echo SHOULD_NOT_RUN');expect(b'SHOULD_NOT_RUN');os.write(fd,b'\x03');expect(b'\x1b[?2004hzrun> ')
   line("async cleanup -- sh -c 'echo $$ > pid; exec sleep 25'");expect(b'zrun> ')
@@ -486,5 +494,28 @@ fn zsh_named_options_accept_case_underscores_and_negative_names() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"recovered:fallbacknounset\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn native_command_substitution_uses_session_state_without_a_backend() {
+    let script = concat!(
+        "value=outer; ",
+        "printf '<%s>' \"$(value=inner; printf '%s)' \"$(printf '%s' \"$value\")\"; printf '\\n\\n')\" \"$value\"; ",
+        "IFS=:; printf '[%s]' pre$(printf 'a::b:')post \"$(true)\"; ",
+        "result=$(printf '%s' \"$1\"; exit 7); printf ':%s:%s' \"$?\" \"$result\"; ",
+        "false && printf '%s' \"$(printf bad >&2)\"; ",
+        "printf '<%s>' \"`printf tick`\"",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zrun"))
+        .env("ZRUN_SHELL", "/missing-backend")
+        .args(["-c", script, "fixture", "two words"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"<inner)><outer>[prea][][b][post][]:7:two words<tick>"
+    );
     assert!(output.stderr.is_empty(), "{output:?}");
 }
