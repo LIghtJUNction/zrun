@@ -1,0 +1,16 @@
+{
+  "unavailable": "Statistiques Zrun indisponibles",
+  "summary": "%1 exécutées · %2 exécutions évitées",
+  "brokers": "%1 en ligne",
+  "started": "Commandes exécutées",
+  "avoided": "Exécutions évitées",
+  "memory_hits": "Résultats du cache mémoire",
+  "valkey_hits": "Résultats du cache Valkey",
+  "coalesced": "Requêtes fusionnées",
+  "scope": "Répertoire d’exécution local",
+  "activity": "MCP : %1 en cours · %2 en attente",
+  "reuseShare": "%1 opérations sur %2 ont réutilisé un traitement",
+  "noActivity": "Aucune activité de commande",
+  "local_started": "CLI et shell",
+  "mcp_started": "Commandes MCP"
+}

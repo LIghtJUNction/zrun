@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "lightjunction.zrun",
+  "name": "Zrun",
+  "version": "0.1.4",
+  "author": "LIghtJUNction",
+  "license": "MIT",
+  "description": "Command activity and reuse across the local Zrun CLI, shell, and MCP.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "BarWidget.qml"},
+  "barWidget": {
+    "displayName": "Zrun",
+    "description": "Track Zrun commands and reuse.",
+    "category": "Development",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

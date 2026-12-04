@@ -117,18 +117,26 @@ fn startup(stderr: &mut impl BufRead) -> String {
     line.trim_end().to_owned()
 }
 
-fn post(
-    mut socket: impl Read + Write,
-    host: &str,
-    authorization: &str,
-    request: &Value,
-) -> (u16, Value) {
+fn send_request(socket: &mut impl Write, host: &str, authorization: &str, request: &Value) {
     let body = serde_json::to_string(request).expect("serialize test request");
     write!(
         socket,
         "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{authorization}\r\n{body}",
         body.len(),
     ).expect("send MCP request");
+}
+
+fn post(
+    mut socket: impl Read + Write,
+    host: &str,
+    authorization: &str,
+    request: &Value,
+) -> (u16, Value) {
+    send_request(&mut socket, host, authorization, request);
+    read_response(socket)
+}
+
+fn read_response(mut socket: impl Read) -> (u16, Value) {
     let mut reply = String::new();
     socket
         .read_to_string(&mut reply)
@@ -302,6 +310,229 @@ fn tcp_unix_stdio_and_cli_share_one_cache_and_keep_tcp_authenticated() {
         &format!("{}\n", reusable()),
     );
     assert_eq!(lines(&output)[0]["disposition"], "cached");
+}
+
+#[test]
+fn disconnecting_the_first_caller_preserves_an_inflight_result() {
+    let directory = Directory::new();
+    let token = "test-coalesced-disconnect-0123456789";
+    let authorization = format!("Authorization: Bearer {token}\r\n");
+    let (_server, mut stderr) = start(
+        zrun()
+            .args(["mcp", "--http", "127.0.0.1:0"])
+            .env("ZRUN_MCP_TOKEN", token)
+            .env("XDG_RUNTIME_DIR", &directory.0)
+            .env_remove("ZRUN_VALKEY_SOCKET"),
+    );
+    let banner = startup(&mut stderr);
+    let addr = banner
+        .strip_prefix("zrun: http://")
+        .and_then(|s| s.strip_suffix("/mcp"))
+        .unwrap_or_else(|| panic!("unexpected startup line: {banner}"));
+    let job = json!({
+        "script": "while [ ! -f release ]; do sleep 0.02; done; printf shared",
+        "cwd": directory.0, "timeout_ms": 15000,
+        "reuse": {"scope":"fixture", "input_revision":"one", "ttl_ms":0}
+    });
+    let wait_for = |field: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = zrun()
+                .arg("--stats")
+                .env("XDG_RUNTIME_DIR", &directory.0)
+                .output()
+                .unwrap();
+            let stats = lines(&output).pop().unwrap();
+            if stats["counters"][field] == 1 {
+                assert_eq!(stats["counters"]["started"], 1);
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{stats}");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let mut first = TcpStream::connect(addr).unwrap();
+    send_request(&mut first, addr, &authorization, &call(1, job.clone()));
+    wait_for("started");
+    let mut second = TcpStream::connect(addr).unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    send_request(&mut second, addr, &authorization, &call(2, job));
+    wait_for("coalesced");
+    drop(first);
+    fs::write(directory.0.join("release"), []).unwrap();
+    let (status, reply) = read_response(second);
+    assert_eq!(status, 200);
+    let delivery = &reply["result"]["structuredContent"];
+    assert_eq!(delivery["disposition"], "coalesced");
+    assert_eq!(delivery["result"]["exit_code"], 0);
+    assert_eq!(delivery["result"]["stdout"]["data"], "shared");
+}
+
+#[test]
+fn live_stats_count_launches_and_reuse_and_drop_exited_brokers() {
+    let directory = Directory::new();
+    let mut server = Server(
+        zrun()
+            .args(["mcp", "--stdio"])
+            .env("XDG_RUNTIME_DIR", &directory.0)
+            .env_remove("ZRUN_VALKEY_SOCKET")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start stdio broker"),
+    );
+    let mut input = server.0.stdin.take().unwrap();
+    let mut output = BufReader::new(server.0.stdout.take().unwrap());
+    for request in [
+        rpc(
+            1,
+            "tools/call",
+            json!({"name":"shell_batch","arguments":{
+                "commands":[reusable(), reusable()]
+            }}),
+        ),
+        call(2, reusable()),
+    ] {
+        writeln!(input, "{request}").unwrap();
+        let mut response = String::new();
+        assert_ne!(output.read_line(&mut response).unwrap(), 0);
+    }
+
+    let stats = || {
+        let output = zrun()
+            .arg("--stats")
+            .env("XDG_RUNTIME_DIR", &directory.0)
+            .output()
+            .unwrap();
+        lines(&output).pop().unwrap()
+    };
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = stats();
+        if report["avoided"] == 2 {
+            assert_eq!(
+                report,
+                json!({
+                    "version": 1, "brokers": 1, "local_started": 0, "avoided": 2,
+                    "counters": {
+                        "started": 1, "memory_hits": 1, "valkey_hits": 0,
+                        "coalesced": 1, "queued": 0, "active": 0
+                    }
+                })
+            );
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{report}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // A broker killed before its publisher can clean up is still excluded.
+    drop(server);
+    assert_eq!(stats()["brokers"], 0);
+    assert_eq!(fs::read_dir(directory.0.join("zrun")).unwrap().count(), 0);
+}
+
+#[test]
+fn local_stats_survive_cli_exit_and_count_managed_jobs_once() {
+    let directory = Directory::new();
+    let local = || {
+        let mut command = zrun();
+        command
+            .env("XDG_RUNTIME_DIR", &directory.0)
+            .env_remove("ZRUN_VALKEY_SOCKET");
+        command
+    };
+    let stats = || {
+        lines(&local().arg("--stats").output().unwrap())
+            .pop()
+            .unwrap()
+    };
+
+    for (args, started) in [
+        (&["--help"][..], 0),
+        (&["/bin/true"][..], 1),
+        (&["/missing-zrun-stats-test-program"][..], 1),
+        (
+            &["-c", "echo native | /bin/cat; false && /bin/false"][..],
+            4,
+        ),
+        (&["run", "printf managed; /bin/true"][..], 5),
+        (&["ai", "run", "echo managed; /bin/true"][..], 6),
+    ] {
+        let output = local().args(args).output().unwrap();
+        let expected = if args[0].starts_with("/missing") {
+            127
+        } else if args[0] == "-c" {
+            1
+        } else {
+            0
+        };
+        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
+        let report = stats();
+        assert_eq!(report["brokers"], 0);
+        assert_eq!(report["local_started"], started, "{args:?}: {report}");
+        assert_eq!(report["counters"]["started"], started);
+    }
+
+    let mut command = local();
+    command.arg("batch");
+    let request = reusable();
+    let results = lines(&process_input(command, &format!("{request}\n{request}\n")));
+    assert_eq!(results.len(), 2);
+    let report = stats();
+    assert_eq!(report["local_started"], 7);
+    assert_eq!(report["avoided"], 1);
+
+    let children: Vec<_> = (0..8)
+        .map(|_| local().arg("/bin/true").spawn().unwrap())
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    assert_eq!(stats()["local_started"], 15);
+}
+
+#[test]
+fn forwarded_cli_commands_are_counted_only_by_the_broker() {
+    let directory = Directory::new();
+    let socket = directory.0.join("mcp.sock");
+    let local = || {
+        let mut command = zrun();
+        command.env("XDG_RUNTIME_DIR", &directory.0);
+        command
+    };
+    let (server, mut stderr) = start(local().args(["ai", "connect", "--unix"]).arg(&socket));
+    startup(&mut stderr);
+
+    let output = local()
+        .env("ZRUN_SOCKET", &socket)
+        .args(["run", "echo forwarded; /bin/true"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"forwarded\n");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let report = lines(&local().arg("--stats").output().unwrap())
+            .pop()
+            .unwrap();
+        assert_eq!(report["local_started"], 0, "{report}");
+        if report["counters"]["started"] == 1 {
+            assert_eq!(report["brokers"], 1);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{report}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(server);
+    let report = lines(&local().arg("--stats").output().unwrap())
+        .pop()
+        .unwrap();
+    assert_eq!(report["counters"]["started"], 0, "{report}");
 }
 
 #[test]

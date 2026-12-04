@@ -13,6 +13,7 @@ Table 1. Work performed and the boundary of each measurement.
 | Scenario | Timed or observed work | Interpretation |
 | --- | --- | --- |
 | `spawn_join` | Allocate the handle vector, spawn N tasks returning their index, then await every handle and verify its exact index. | End-to-end spawn and join throughput, including handle management. |
+| `contended_spawn` | Four external threads start at a common barrier and submit disjoint index ranges one task at a time. Both engines use background worker pools even at one worker. Join and verify every index. | Tasks/s from releasing producers through collecting every join, and per-task P50/P99 from just before the sampled spawn call to first poll. Producer launch is outside the timed interval. |
 | `batch_join` | Submit one iterator of N Futures using `Pool::spawn_batch` on zrun and one `Runtime::spawn` per Future on Tokio. Both use their multi-thread runtime, even at one worker. Each Future self-wakes K times and returns its index. | Optional end-to-end batch throughput. Raw samples also record submission time through obtaining all handles. |
 | `yield` | Pre-spawn N identical Futures. Each self-wakes and returns Pending K times, then returns its index. Time `block_on` through all joins. | N × K wake operations per second. Final polls and join bookkeeping are included. `yield_ns_per_op` is a wall-time proxy, not isolated CPU scheduling overhead. |
 | `batch_external_wake_latency` | Use the same submissions as `batch_join`, with a producer thread waking each Future as soon as it registers. Verify every return value and at least one wake started before the producer observed submission completion. Requires at least two workers. | Optional P99 for concurrent external wakes and submission. Samples include wakes before and after the submission boundary. |
@@ -24,6 +25,8 @@ Table 1. Work performed and the boundary of each measurement.
 Every task-returning scenario verifies each handle's expected index, completed count, checksum and zero remaining live tasks. Pending memory verifies N initial polls and N cancellations. A failed check produces a nonzero process exit and cannot supply a valid measurement. The comparator defaults to 16 self-wakes per task and at most 10,000 latency observations per process. The selected latency task indices are deterministic and identical for both engines; the timestamp overhead is part of that measurement.
 
 RSS means the current resident set, using Linux `/proc/<pid>/status` `VmRSS`, macOS `ps` RSS, or Windows process working set. Values are converted to bytes. The raw record includes the source and availability. Negative differences are preserved; missing, zero and negative values are not treated as a successful memory ratio. RSS has page-level granularity and includes allocator retention and shared-page residency, so it cannot by itself prove allocation size or a memory leak.
+
+The scheduler comparator also records `peak_rss_bytes`, the Linux kernel's process high-water RSS (`VmHWM`) read at the end of each workload. The TCP runner records the server process separately as `server_peak_rss_bytes`. Other platforms return null. These are whole-process peaks up to collection, including task handles and harness storage. For `pending_memory`, use the separate live RSS increment to estimate bytes per pending task.
 
 ## 2. Build and collect independent samples
 
@@ -82,7 +85,7 @@ Table 2. P0 ratio directions and targets inherited from the design.
 | `pending_bytes_per_task`, bytes/task | Lower | ≤ 0.85 | ≤ 0.60 |
 | `idle_rss_delta_bytes`, bytes | Lower | ≤ 0.80 | ≤ 0.50 |
 
-On Linux, `yield_process_cpu_ns` is the difference from `CLOCK_PROCESS_CPUTIME_ID` across the timed yield workload. It counts CPU consumed by the process's threads, including both user and kernel time. Division by the verified wake count gives CPU ns/wake. At one worker, it starts after submission. At multiple workers, it includes submission because workers can already be polling. Runtime creation, the post-run registry drain, and report output are outside the CPU interval. The timed code includes the common futures and join verification. This is a workload CPU cost, distinct from wall time and function-level attribution. Unsupported platforms return null.
+On Linux and macOS, `yield_process_cpu_ns` is the difference from `CLOCK_PROCESS_CPUTIME_ID` across the timed yield workload. Windows uses the sum of kernel and user time from `GetProcessTimes`. This metric counts CPU consumed by the process's threads, including both user and kernel time. Division by the verified wake count gives CPU ns/wake. At one worker, it starts after submission. At multiple workers, it includes submission because workers can already be polling. Runtime creation, the post-run registry drain, and report output are outside the CPU interval. The timed code includes the common futures and join verification. This is a workload CPU cost, distinct from wall time and function-level attribution. If the interval is below the process clock resolution or the platform clock is unavailable, the CPU fields are null.
 
 For each wake-latency scenario, the per-process P99 is computed from the retained raw latencies. The runner verifies that value and summarizes those process P99 values; the summary's P99 is **not** a pooled P99 over all tasks and rounds. Low latency-sample counts and short runs should remain visible in any interpretation.
 
@@ -155,3 +158,6 @@ python3 scripts/benchmark_tcp.py --binary target/release/zrun-tcp-bench \
 ```
 
 同一版本的客户端也可用 `--baseline PATH` 对照较早版本的 zrun 服务端。报告此时按两版相等的阈值评估变化，与 Tokio 的阶段门槛分别解读。
+
+
+The manual **Tokio performance matrix** workflow runs the scheduler and loopback TCP comparisons on Linux, macOS and Windows. Each OS and worker count has a separate runner. Artifacts contain per-process output, compiler and host details, raw samples and confidence intervals. A successful job means the measurements completed and passed the correctness checks. Each metric has its own threshold in the report. CPU allocation and oversubscription depend on the hosted runner.

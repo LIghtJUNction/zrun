@@ -413,3 +413,121 @@ fn cancellation_storm_reclaims_armed_timers_and_preserves_live_deadlines() {
         }
     }
 }
+
+#[test]
+fn repeated_abort_drains_registered_timers_and_reuses_every_slot() {
+    use std::future::{Future, poll_fn};
+    use std::pin::pin;
+
+    const CAPACITY: usize = 32;
+    let mut pool = Pool::with_max_tasks(4, CAPACITY).unwrap();
+    let timer = pool.timer();
+    for _ in 0..32 {
+        let (registered, ready) = mpsc::channel();
+        let mut jobs = Vec::with_capacity(CAPACITY);
+        for _ in 0..CAPACITY {
+            let timer = timer.clone();
+            let mut entered = Some(registered.clone());
+            jobs.push(
+                pool.spawn(async move {
+                    let mut sleep = pin!(timer.sleep(Duration::from_secs(600)));
+                    poll_fn(|cx| {
+                        let result = sleep.as_mut().poll(cx);
+                        if result.is_pending()
+                            && let Some(entered) = entered.take()
+                        {
+                            entered.send(()).unwrap();
+                        }
+                        result
+                    })
+                    .await
+                })
+                .unwrap(),
+            );
+        }
+        drop(registered);
+        for _ in 0..CAPACITY {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert_eq!(pool.stats().timer_entries, CAPACITY);
+        assert!(matches!(
+            pool.spawn(async {}),
+            Err(SpawnError::AtCapacity { .. })
+        ));
+        for job in &jobs {
+            job.abort();
+            job.abort();
+        }
+        pool.block_on(async {
+            for job in jobs {
+                assert_eq!(job.await, Err(JoinError::Cancelled));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pool.stats().active_tasks != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled tasks kept admission slots"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(pool.stats().timer_entries, 0);
+        assert_eq!(pool.stats().queued_tasks, 0);
+    }
+}
+
+#[test]
+fn one_external_producer_can_reach_a_peer_while_its_first_task_is_blocked() {
+    let mut pool = Pool::new(2).unwrap();
+    let (started, entered) = mpsc::channel();
+    let (release, hold) = mpsc::channel();
+    let first = pool
+        .spawn(async move {
+            started.send(thread::current().id()).unwrap();
+            hold.recv_timeout(Duration::from_secs(10)).unwrap();
+        })
+        .unwrap();
+    let first_worker = entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (started, entered) = mpsc::channel();
+    let second = pool
+        .spawn(async move {
+            started.send(thread::current().id()).unwrap();
+        })
+        .unwrap();
+    let second_worker = entered.recv_timeout(Duration::from_secs(5));
+    release.send(()).unwrap();
+    pool.block_on(first).unwrap();
+    pool.block_on(second).unwrap();
+    assert_ne!(first_worker, second_worker.unwrap());
+}
+
+#[test]
+fn a_burst_of_blocking_jobs_reaches_every_compute_worker() {
+    const WORKERS: usize = 4;
+    let mut pool = Pool::new(WORKERS).unwrap();
+    for _ in 0..16 {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, entered) = mpsc::channel();
+        // One batch publishes all four jobs to a single queue. Each worker
+        // must pass remaining work on before it enters the gated user poll.
+        let jobs = pool.spawn_batch((0..WORKERS).map(|_| {
+            let gate = gate.clone();
+            let started = started.clone();
+            async move {
+                started.send(thread::current().id()).unwrap();
+                park_until_done(&gate);
+            }
+        }));
+        let observed = (0..WORKERS)
+            .map(|_| entered.recv_timeout(Duration::from_secs(5)))
+            .collect::<Result<HashSet<_>, _>>();
+        // Always release the workers, including when the timeout fired.
+        let (release, changed) = &*gate;
+        *release.lock().unwrap() = true;
+        changed.notify_all();
+        for job in jobs {
+            pool.block_on(job.unwrap()).unwrap();
+        }
+        assert_eq!(observed.unwrap().len(), WORKERS);
+    }
+}

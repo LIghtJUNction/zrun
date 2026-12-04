@@ -1,6 +1,7 @@
 //! Literal completion for unfinished native shell input. Never evaluates a command or expansion.
 mod branches;
 mod commands;
+mod provider;
 
 use super::{BUILTINS, execute::State, syntax};
 use commands::Group;
@@ -36,6 +37,7 @@ struct Target<'a> {
     range: Range<usize>,
     prefix: String,
     position: Position,
+    command_words: Vec<String>,
 }
 
 // Unlike the execution parser, editing must accept a trailing escape or unclosed quote.
@@ -112,6 +114,8 @@ fn target(line: &str, cursor: usize) -> Option<Target<'_>> {
     let mut position = Position::Command;
     let mut redirect = false;
     let mut other_repo = false;
+    let mut command_words = Vec::new();
+    let mut literal_context = true;
     while i < line.len() {
         let tail = &line[i..];
         let c = tail.chars().next()?;
@@ -125,6 +129,8 @@ fn target(line: &str, cursor: usize) -> Option<Target<'_>> {
             if c == '\n' {
                 position = Position::Command;
                 other_repo = false;
+                command_words.clear();
+                literal_context = true;
                 redirect = false;
             }
             i += c.len_utf8();
@@ -142,19 +148,22 @@ fn target(line: &str, cursor: usize) -> Option<Target<'_>> {
             if !is_redirect {
                 position = Position::Command;
                 other_repo = false;
+                command_words.clear();
+                literal_context = true;
             }
             continue;
         }
         let (length, value, expansion) = word(tail);
         let end = i + length;
         if cursor <= end {
-            if expansion {
+            if expansion || (!literal_context && !redirect) {
                 return None;
             }
             return Some(Target {
                 word: &line[i..end],
                 range: i..end,
                 prefix: word(&line[i..cursor]).1,
+                command_words: if redirect { Vec::new() } else { command_words },
                 position: if redirect {
                     Position::Argument
                 } else {
@@ -172,17 +181,36 @@ fn target(line: &str, cursor: usize) -> Option<Target<'_>> {
             {
                 other_repo = true;
             }
-            position = next_position(position, &line[i..end], &value);
+            let next = next_position(position, &line[i..end], &value);
+            if position == Position::Command {
+                command_words.clear();
+                if next == Position::Argument
+                    || matches!(next, Position::Group(Group::Git | Group::Cargo))
+                {
+                    literal_context &= !expansion;
+                    command_words.push(value);
+                }
+            } else if matches!(position, Position::Options(_, _)) && value == "--" {
+                command_words.clear();
+            } else if !command_words.is_empty() {
+                literal_context &= !expansion;
+                command_words.push(value);
+            }
+            position = next;
             if other_repo && position == Position::Group(Group::Git) {
                 position = Position::Group(Group::GitOtherDirectory);
             }
         }
         i = end;
     }
+    if !literal_context && !redirect {
+        return None;
+    }
     Some(Target {
         word: "",
         range: cursor..cursor,
         prefix: String::new(),
+        command_words: if redirect { Vec::new() } else { command_words },
         position: if redirect {
             Position::Argument
         } else {
@@ -288,6 +316,18 @@ fn candidates(state: &State, target: &Target<'_>) -> BTreeSet<String> {
     let prefix = target.prefix.as_str();
     if !display_safe(prefix) {
         return matches;
+    }
+    if !target.command_words.is_empty() {
+        if prefix.contains('/') && target.position == Position::Argument {
+            add_paths(state, prefix, Position::Argument, &mut matches);
+            return matches;
+        }
+        if let Some(provided) = provider::candidates(state, &target.command_words, prefix) {
+            return provided;
+        }
+        if target.position == Position::Argument {
+            return matches;
+        }
     }
     match target.position {
         Position::Group(group) if !prefix.contains('/') => {
@@ -507,7 +547,7 @@ mod tests {
         fs::create_dir(f.root.join("bin/brook")).unwrap();
         symlink("bravo", f.root.join("bin/bright")).unwrap();
         symlink("absent", f.root.join("bin/broken")).unwrap();
-        assert_eq!(f.run("br", "").candidates, ["bravo", "bright"]);
+        assert_eq!(f.run("br", "").candidates, ["bravo", "break", "bright"]);
         assert_eq!(f.apply("bra", ""), "bravo ");
         assert_eq!(f.run("as", "").candidates, ["async"]);
         assert_eq!(f.apply("aw", ""), "await ");
@@ -537,13 +577,18 @@ mod tests {
             assert_eq!(f.run(prefix, "").candidates, ["dolphin"], "{prefix}");
         }
         for prefix in [
-            "true 'literal | ;' do",
-            "true \\| do",
+            "true 'literal | ;' ./do",
+            "true \\| ./do",
             ">do",
             "dolphin 2>do",
             "cat<do",
         ] {
-            assert_eq!(f.run(prefix, "").candidates, ["document"], "{prefix}");
+            let expected = if prefix.contains("./") {
+                "./document"
+            } else {
+                "document"
+            };
+            assert_eq!(f.run(prefix, "").candidates, [expected], "{prefix}");
         }
         assert!(f.run("echo # dol", "").candidates.is_empty());
         assert_eq!(f.apply("async t -", ""), "async t -- ");
@@ -554,15 +599,20 @@ mod tests {
         let f = Fixture::new();
         let name = "alpha 'quoted' \"cost$\"; $(nothing)";
         f.file(name, 0o644);
-        for prefix in ["cat alpha", "cat 'alpha", "cat \"alpha", "cat alpha\\ "] {
+        for prefix in [
+            "cat ./alpha",
+            "cat './alpha",
+            "cat \"./alpha",
+            "cat ./alpha\\ ",
+        ] {
             let line = f.apply(prefix, "");
-            let program = syntax::parse(&line).unwrap();
+            let program = syntax::program(&line).unwrap();
             let word = &program[0].1[0].words[1];
             assert!(
-                matches!(&word[..],[syntax::Part::Text(text)] if text==name),
+                matches!(&word[..],[syntax::Part::Text(text)] if text==&format!("./{name}")),
                 "{line:?}"
             );
-            assert_eq!(f.run(prefix, "").candidates, [name]);
+            assert_eq!(f.run(prefix, "").candidates, [format!("./{name}")]);
         }
         assert!(f.run("cat $HOME/alpha", "").candidates.is_empty());
         assert!(f.run("cat `printf hello`", "").candidates.is_empty());
@@ -576,18 +626,18 @@ mod tests {
         f.file("海岸红", 0o600);
         f.file("éa", 0o600);
         f.file("êb", 0o600);
-        assert_eq!(f.apply("cat 海", ""), "cat 海岸");
-        assert_eq!(f.run("cat 海岸", "").candidates, ["海岸红", "海岸青"]);
-        assert!(f.run("cat 海岸", "").replace.is_none());
-        let line = "cat 海";
-        assert!(complete(&f.state, line, 5).candidates.is_empty());
+        assert_eq!(f.apply("cat ./海", ""), "cat ./海岸");
+        assert_eq!(f.run("cat ./海岸", "").candidates, ["./海岸红", "./海岸青"]);
+        assert!(f.run("cat ./海岸", "").replace.is_none());
+        let line = "cat ./海";
+        assert!(complete(&f.state, line, 7).candidates.is_empty());
         assert!(
             complete(&f.state, line, line.len() + 1)
                 .candidates
                 .is_empty()
         );
-        assert_eq!(f.apply("cat 海岸青", "old next"), "cat 海岸青 next");
-        assert_eq!(f.apply("cat 海岸青", "old|pwd"), "cat 海岸青|pwd");
+        assert_eq!(f.apply("cat ./海岸青", "old next"), "cat ./海岸青 next");
+        assert_eq!(f.apply("cat ./海岸青", "old|pwd"), "cat ./海岸青|pwd");
         fs::create_dir(f.root.join("my dir")).unwrap();
         f.file("my file", 0o644);
         assert_eq!(f.apply("cd my", ""), "cd my\\ dir/");
@@ -604,14 +654,14 @@ mod tests {
         let fifo = CString::new(f.root.join("pipe").as_os_str().as_bytes()).unwrap();
         // SAFETY: fixture owns this new pathname and keeps the C string live for mkfifo.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert!(f.run("cat p", "").candidates.is_empty());
+        assert!(f.run("cat ./p", "").candidates.is_empty());
         assert!(
             !f.run("cat ", "")
                 .candidates
                 .iter()
                 .any(|s| s.starts_with('.'))
         );
-        assert_eq!(f.apply("cat .h", ""), "cat .hidden ");
+        assert_eq!(f.apply("cat ./.h", ""), "cat ./.hidden ");
     }
     #[test]
     fn git_cargo_and_zrun_complete_their_actual_command_positions() {
@@ -651,6 +701,60 @@ mod tests {
     }
 
     #[test]
+    fn installed_completion_definitions_control_argument_candidates() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("demo-directory")).unwrap();
+        assert!(f.run("systemctl status dem", "").candidates.is_empty());
+        assert_eq!(
+            f.apply("unknown-fixture ./dem", ""),
+            "unknown-fixture ./demo-directory/"
+        );
+        let Some(bash) = ["/usr/bin/bash", "/bin/bash"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file() && executable(path))
+        else {
+            return;
+        };
+        symlink(bash, f.root.join("bin/bash")).unwrap();
+        if !Path::new("/usr/share/bash-completion/bash_completion").is_file() {
+            return;
+        }
+        f.file("bin/unit-fixture", 0o700);
+        f.state
+            .env
+            .insert("BASH_COMPLETION_USER_DIR".into(), f.root.as_os_str().into());
+        fs::create_dir_all(f.root.join("completions")).unwrap();
+        fs::write(
+            f.root.join("completions/unit-fixture.bash"),
+            "_fixture() { [[ demo.service == \"$2\"* ]] && COMPREPLY=(demo.service); }\ncomplete -F _fixture unit-fixture\n",
+        )
+        .unwrap();
+        for line in [
+            "unit-fixture dem",
+            "command unit-fixture dem",
+            "async task -- unit-fixture dem",
+            "true | unit-fixture dem",
+        ] {
+            assert_eq!(f.run(line, "").candidates, ["demo.service"], "{line}");
+        }
+        assert!(
+            f.run("unit-fixture demo-directory", "")
+                .candidates
+                .is_empty()
+        );
+        assert!(f.run("unknown-fixture dem", "").candidates.is_empty());
+        assert_eq!(
+            f.apply("unknown-fixture ./dem", ""),
+            "unknown-fixture ./demo-directory/"
+        );
+        assert_eq!(
+            f.apply("unit-fixture > dem", ""),
+            "unit-fixture > demo-directory/"
+        );
+    }
+
+    #[test]
     fn ranked_file_filter_and_menu_selection_keep_words_literal() {
         let f = Fixture::new();
         fs::create_dir(f.root.join("words")).unwrap();
@@ -665,7 +769,7 @@ mod tests {
         assert_eq!(span, 4..10);
         let mut line = line.to_owned();
         line.replace_range(span, &insert);
-        let parsed = syntax::parse(&line).unwrap();
+        let parsed = syntax::program(&line).unwrap();
         assert!(matches!(&parsed[0].1[0].words[1][..],[syntax::Part::Text(s)] if s==name));
         assert!(matches!(&parsed[0].1[0].words[2][..],[syntax::Part::Text(s)] if s=="tail"));
         assert!(select("printf $X", 9, name).is_none());

@@ -1,0 +1,16 @@
+{
+  "unavailable": "Zrun-Statistik nicht verfügbar",
+  "summary": "%1 ausgeführt · %2 Ausführungen vermieden",
+  "brokers": "%1 online",
+  "started": "Ausgeführte Befehle",
+  "avoided": "Vermiedene Ausführungen",
+  "memory_hits": "Speicher-Cache-Treffer",
+  "valkey_hits": "Valkey-Cache-Treffer",
+  "coalesced": "Zusammengeführte Anfragen",
+  "scope": "Lokales Laufzeitverzeichnis",
+  "activity": "MCP: %1 aktiv · %2 in der Warteschlange",
+  "reuseShare": "%1 von %2 Vorgängen nutzten vorhandene Arbeit",
+  "noActivity": "Noch keine Befehlsaktivität",
+  "local_started": "CLI und Shell",
+  "mcp_started": "MCP-Befehle"
+}

@@ -142,7 +142,7 @@ struct Screen {
     paste_enabled: bool,
 }
 impl Screen {
-    fn new(state: &State, echo: bool) -> Self {
+    fn new(state: &State, echo: bool, continuation: bool) -> Self {
         let term = state.env.get(OsStr::new("TERM")).and_then(|v| v.to_str());
         let ansi = !matches!(term, None | Some("" | "dumb"));
         let color = ansi
@@ -150,7 +150,14 @@ impl Screen {
                 .env
                 .get(OsStr::new("NO_COLOR"))
                 .is_none_or(|s| s.is_empty());
-        let prompt = prompt::current(state);
+        let prompt = if continuation {
+            state.env.get(OsStr::new("PS2")).map_or_else(
+                || "> ".to_owned(),
+                |value| value.to_string_lossy().into_owned(),
+            )
+        } else {
+            prompt::current(state)
+        };
         let prompt_width = visible_prompt_width(&prompt);
         Self {
             prompt,
@@ -276,6 +283,7 @@ pub(super) fn read_line(
     signal: &Interrupt,
     state: &State,
     history: &mut History,
+    continuation: bool,
 ) -> io::Result<Line> {
     let mut keys = Reader {
         signal,
@@ -285,7 +293,7 @@ pub(super) fn read_line(
         return keys.canonical();
     }
     let terminal = Mode::enter()?;
-    let mut screen = Screen::new(state, terminal.echo());
+    let mut screen = Screen::new(state, terminal.echo(), continuation);
     screen.begin()?;
     let mut edit = Buffer::default();
     let mut too_long = false;

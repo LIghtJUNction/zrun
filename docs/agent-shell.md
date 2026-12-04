@@ -19,7 +19,20 @@ await first
 
 这段输入会先打印工作目录，再打印 `<two words>`。赋值保存在当前会话，`export` 让后续子进程继承指定变量。每个命名任务在提交时取得目录和变量的副本，标准输入为 `/dev/null`。`await 名称…` 按指定顺序交付已捕获的标准输出和错误输出，`await *` 按提交顺序等待，`await --ready` 优先交付已完成的任务。最多同时保留 128 个待收取任务，每个输出流最多保留 64 KiB。`$?` 保存上一条命令的退出码。对前台程序按 Ctrl-C 会发送中断，Ctrl-D 或 `exit` 结束当前会话。
 
-原生语法支持单双引号、反斜杠转义、变量与位置参数、管道、`&&`、`||` 及常用文件重定向。它按输入行解析；通配符展开、命令替换、函数、循环、多行引号和交互历史尚未实现。可用 `zrun --shell -c '…'` 调用配置的兼容 shell，或在 zrun 提示符输入 `shell -- 命令`。兼容 shell 的路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
+`read [-rs] [-p PROMPT] [NAME]` 从标准输入读取一行，默认保存到 `REPLY`。
+`-r` 保留反斜杠，`-s` 关闭终端输入回显，`-p` 仅在输入来自终端时显示提示。
+例如 `read -rsp 'Password: ' PASSWORD && export PASSWORD`。读取的值不会作为命令进入历史。
+
+
+原生 shell 支持函数、条件和循环、`case`、`[[ … ]]`、数组、算术展开、路径通配、括号子会话、here-document、管道和文件重定向。可用 `&` 启动后台任务，`wait "$!"` 等待最近启动的任务。输入尚未结束时，终端会显示续行提示。
+
+`$(命令)` 和反引号在原生会话副本中运行并捕获标准输出。输出末尾的换行会被移除，未引用的命令替换输出按 `IFS` 分割，捕获上限为 64 KiB。`<(命令)` 和 `>(命令)` 分别提供读和写的管道端点。
+
+默认数组下标从 0 开始，未引用的普通参数按 `IFS` 分割。启动 zrun 前设置 `ZRUN_DIALECT=zsh`，数组下标从 1 开始，普通参数默认保留为一个字段。两种模式都在 zrun 内执行。仓库的 `scripts/check-bash-compat.py` 和 `scripts/check-zsh-compat.py` 用实际 Bash 和 Zsh 比较退出码和输出。
+
+原生参数展开支持长度、切片、模式裁剪、替换和条件赋值。Bash 和 Zsh 的可见差异用 `scripts/check-shell-audit.py` 对照输出、错误输出和退出码。Zsh 模式也支持 `repeat`、`always` 以及 `${(U)name}`、`${(j.:.)array}` 等参数旗标。
+
+需要指定外部解释器时，可以用 `zrun --shell -c '…'`，或在 zrun 提示符输入 `shell -- 命令`。外部解释器路径依次取自 `ZRUN_SHELL`、`$XDG_CONFIG_HOME/zrun/shell`（默认 `~/.config/zrun/shell`）、启动环境的 `SHELL` 和 `/bin/sh`。
 
 命名任务也可通过专用的 `# zrun:1` 文件提交给受管队列。该格式支持显式输入版本、超时及跨客户端复用。命令服务另有 `zrun run`、`zrun batch` 和 MCP 入口。详见[受管脚本语法](native-script.md)。
 
@@ -51,6 +64,19 @@ curl --unix-socket "$ZRUN_SOCKET" http://zrun/mcp \
 ```
 
 MCP 客户端依次使用 `initialize`、`notifications/initialized` 和 `tools/list`。TCP 通过 `zrun mcp --http 127.0.0.1:PORT` 启动，需要预置至少 32 个字符的 `ZRUN_MCP_TOKEN`，客户端带 `Authorization: Bearer <token>`。服务支持同时指定 `--http` 和 `--unix`。TCP 监听限制在 loopback，与 Unix socket 一样用于可信本地客户端。
+
+### 本地实时统计
+
+`zrun --stats` 返回版本为 1 的 JSON，汇总本地 CLI、原生 Shell 和当前在线的 MCP broker。CLI 和 Shell 的累计数保存在当前用户的运行目录，命令或终端退出后仍可读。MCP broker 从启动开始计数，退出后从汇总移除。经 stdio 或 CLI 转发到共享服务的命令由服务端计一次。
+
+- `started` 统计直接启动的程序、原生 Shell 已执行的内建命令及外部程序，以及成功启动的受管任务。原生 Shell 的管道按实际执行的阶段计数。受管任务按请求计一次，包括之后执行失败或超时的任务。
+- `local_started` 是 `started` 中由本地 CLI 和 Shell 执行的部分。通过 `--shell`、`--zsh` 或脚本 shebang 交给其他解释器时，zrun 统计解释器启动一次。
+- `memory_hits`、`valkey_hits` 和 `coalesced` 分别统计本地结果命中、Valkey 结果命中和合并到在途任务的请求。三项之和为 `avoided`。
+- `queued` 和 `active` 是在线 MCP 服务中当前排队和已被 worker 领取的任务数。后者包括正在查 Valkey 的任务。
+- `brokers` 是当前可读取统计的服务数。为零时仍可读取本地 CLI 和 Shell 计数。统计只保存计数和 MCP 服务的进程标识。
+
+统计使用私有的 `XDG_RUNTIME_DIR`。变量未设置时可使用现有的 `/run/user/<uid>`。MCP 快照最多每秒写入一次。没有有效的运行目录时，命令仍可执行。Omarchy 状态栏插件见 [安装说明](../packaging/omarchy/README.md)。
+
 
 stdio 采用每行一条 JSON-RPC。HTTP 每次 POST 处理一条消息，请求支持 Content-Length 和 chunked，响应使用 JSON，通知返回 HTTP 202。独立 GET 事件流返回 405。协议版本为 2025-11-25，兼容 2024-11-05、2025-03-26 和 2025-06-18 的初始化流程。 [MCP 传输规范](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
 
@@ -168,4 +194,29 @@ Opening an interactive native shell reads this file once. `zrun -ic 'gs'` explic
 
 ### Completing a command at the terminal
 
+When Bash and its system bash-completion library are available, zrun can consult installed programmable completion functions without loading Bash startup scripts. For example, the systemd completion function can propose user units for `systemctl --user status`. Unknown external arguments stay empty even without a completion backend. Use a slash to explicitly complete a path.
+
 Type `git sta` and press Tab to see matching candidates. Repeated Tab advances, Shift-Tab moves back, and the arrow keys let you choose. Continue typing at any point to filter the original word. Enter accepts the highlighted item and runs the edited command. Right or Space inserts the choice so you can continue adding arguments. Escape restores the line and cursor from before the menu opened. A single match is filled directly. The same editor completes account aliases, executable names, paths and common Git, Cargo, and zrun subcommands.
+
+### Bash 兼容验收
+
+Linux 上的 `zrun -c` 使用 zrun 原生语言。已有 Bash 脚本可以走显式后端，例如 `ZRUN_SHELL=/usr/bin/bash zrun --shell -c '…'`。托管 MCP 命令的语法由服务进程配置的后端决定。
+
+用同一组输入比较 Bash 与两条 zrun 执行路径的退出码、标准输出和标准错误：
+
+```sh
+python3 scripts/check-bash-compat.py ~/.local/bin/zrun --require backend
+python3 scripts/check-bash-compat.py ~/.local/bin/zrun --require native
+```
+
+第二条是原生替换的初步门槛。当前用例覆盖 `set -e`、`pipefail`、`set -u` 及其组合。原生参数展开支持字面默认值和字面后缀移除，仍不支持嵌套展开、通配模式和带引号的操作数。控制流、函数、命令替换、here-doc、数组、trap 等用例仍有已知差异。任何默认替换还需覆盖真实调用方脚本、TTY 与作业控制、信号与中断、重定向与文件描述符、登录启动行为。
+
+### Zsh 兼容验收
+
+Linux 原生 shell 的 `setopt` 和 `unsetopt` 支持 `ALLEXPORT`、`ERR_EXIT`、`PIPE_FAIL` 和 `UNSET`，以及大小写、下划线和 `NO_` 变体。无参数时只列出原生实现中已支持的选项。现有 Zsh 配置和脚本可以用 `zrun --zsh` 交给已安装的 Zsh 执行。
+
+```sh
+python3 scripts/check-zsh-compat.py ~/.local/bin/zrun
+```
+
+对照在独立临时目录中运行 `zsh -f` 和原生 `zrun -c`，比较退出码和两个输出流。需要把它用于强制验收时可加 `--require-native`。原生模式仍有未定义变量诊断、函数、控制流、命令替换、数组、扩展通配和 here-doc 等已知差异。

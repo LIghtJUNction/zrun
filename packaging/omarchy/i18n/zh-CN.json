@@ -1,0 +1,16 @@
+{
+  "unavailable": "无法读取 zrun 统计",
+  "summary": "已执行 %1 次 · 避免重复执行 %2 次",
+  "brokers": "%1 个服务在线",
+  "started": "已执行命令",
+  "avoided": "避免重复执行",
+  "memory_hits": "内存缓存命中",
+  "valkey_hits": "Valkey 缓存命中",
+  "coalesced": "合并在途请求",
+  "scope": "本机运行目录内统计",
+  "activity": "MCP %1 处理中 · %2 排队",
+  "reuseShare": "共 %2 次执行或复用，其中复用 %1 次",
+  "noActivity": "尚无命令活动",
+  "local_started": "CLI 与 Shell",
+  "mcp_started": "MCP 命令"
+}

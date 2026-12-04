@@ -1,11 +1,15 @@
 //! Linux native interactive shell. The session owns its parser, terminal, state and jobs.
 mod complete;
+mod condition;
 mod editor;
 mod execute;
 mod highlight;
 mod history;
+mod lookup;
+mod output;
 mod prompt;
 pub(crate) mod rc;
+mod read;
 mod syntax;
 mod tasks;
 mod terminal_resume;
@@ -94,8 +98,11 @@ enum Line {
     Eof,
 }
 const BUILTINS: &[&str] = &[
-    ":", "ai", "alias", "async", "await", "cd", "command", "exec", "exit", "export", "false",
-    "pwd", "shell", "true", "unalias", "unset", "zsh-call",
+    ".", "eval", "return", "source", ":", "[", "test", "ai", "alias", "async", "await", "builtin",
+    "bye", "cd", "chdir", "dirs", "popd", "pushd", "command", "exec", "exit", "export", "false",
+    "declare", "local", "break", "continue", "wait", "jobs", "trap", "shopt", "echo", "print",
+    "printf", "pwd", "read", "readonly", "set", "setopt", "shift", "shell", "typeset", "true",
+    "type", "unalias", "unset", "unsetopt", "whence", "where", "which", "zsh-call",
 ];
 
 struct Session {
@@ -120,13 +127,46 @@ impl Session {
         })
     }
     fn line(&mut self, line: &str, tty: bool, signal: Option<&Interrupt>) -> io::Result<()> {
-        for stmt in syntax::statements(line) {
-            self.statement(stmt, tty, signal)?;
-            if self.state.exit.is_some() {
-                break;
+        self.state.interrupted = false;
+        if let Some(statements) = syntax::control_statements(line) {
+            for statement in statements {
+                self.statement(statement, tty, signal)?;
+                if self.state.exit.is_some() || self.state.interrupted {
+                    break;
+                }
             }
+        } else {
+            self.run_program(line, syntax::program(line)?, tty, signal)?;
         }
         Ok(())
+    }
+
+    fn run_program(
+        &mut self,
+        line: &str,
+        program: syntax::Program,
+        tty: bool,
+        signal: Option<&Interrupt>,
+    ) -> io::Result<()> {
+        if !program.is_empty()
+            && (!self.prompt_navigation || !self.state.auto_cd(line, &program)?)
+        {
+            execute::execute(
+                &mut self.state,
+                &program,
+                &self.io,
+                &self.control,
+                tty,
+                signal,
+            );
+        } else if !program.is_empty() {
+            self.state.status = 0;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> u8 {
+        self.state.finish(&self.io, &self.control)
     }
     fn statement(&mut self, line: &str, tty: bool, signal: Option<&Interrupt>) -> io::Result<()> {
         let line = line.trim();
@@ -145,7 +185,7 @@ impl Session {
                     .strip_prefix("--")
                     .and_then(|s| s.strip_prefix(char::is_whitespace))
                     .ok_or_else(|| error("usage: async NAME -- COMMAND"))?;
-                let program = syntax::parse(body)?;
+                let program = syntax::program(body)?;
                 if program.is_empty() {
                     return Err(error("usage: async NAME -- COMMAND"));
                 }
@@ -161,6 +201,9 @@ impl Session {
                     .and_then(|s| s.strip_prefix(char::is_whitespace))
                     .ok_or_else(|| error("usage: shell -- COMMAND"))?;
                 let cmd = syntax::Command {
+                    action: None,
+                    negated: false,
+                    pipe_stderr: false,
                     words: [
                         crate::shell()?.to_string_lossy().to_string(),
                         "-c".into(),
@@ -176,14 +219,22 @@ impl Session {
                     &self.io,
                     &self.control,
                     tty,
+                    signal,
                 )
             }
             _ => {
-                let program = syntax::parse(line)?;
+                let program = syntax::program(line)?;
                 if self.prompt_navigation && self.state.auto_cd(line, &program)? {
                     0
                 } else {
-                    execute::execute(&mut self.state, &program, &self.io, &self.control, tty)
+                    execute::execute(
+                        &mut self.state,
+                        &program,
+                        &self.io,
+                        &self.control,
+                        tty,
+                        signal,
+                    )
                 }
             }
         };
@@ -193,16 +244,18 @@ impl Session {
 }
 pub(super) fn interactive() -> io::Result<u8> {
     let mut session = Session::new(vec![])?;
+    session.state.expansion_exit = None;
     session.startup();
-    if let Some(code) = session.state.exit {
-        return Ok(code);
+    if session.state.exit.is_some() {
+        return Ok(session.finish());
     }
     session.prompt_navigation = true;
     let signal = Interrupt::new()?;
     let mut history = history::History::load();
+    let mut pending = String::new();
     loop {
         signal.editing.store(true, Ordering::SeqCst);
-        let line = editor::read_line(&signal, &session.state, &mut history);
+        let line = editor::read_line(&signal, &session.state, &mut history, !pending.is_empty());
         signal.editing.store(false, Ordering::SeqCst);
         let terminate = signal.terminate.load(Ordering::SeqCst);
         if terminate != 0 {
@@ -211,17 +264,46 @@ pub(super) fn interactive() -> io::Result<u8> {
         }
         match line? {
             Line::Text(s) => {
-                if let Err(e) = session.line(&s, true, Some(&signal)) {
-                    eprintln!("zrun: {e}");
+                pending.push_str(&s);
+                match session.line(&pending, true, Some(&signal)) {
+                    Err(ref e)
+                        if syntax::incomplete(e)
+                            && pending.len() < crate::execution::Batch::MAX_INPUT =>
+                    {
+                        pending.push('\n');
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("zrun: {e}");
+                        session.state.status = 2;
+                    }
+                    Ok(()) => {}
+                }
+                pending.clear();
+            }
+            Line::Cancel => {
+                pending.clear();
+                session.state.status = 130;
+            }
+            Line::Rejected => {
+                pending.clear();
+                session.state.status = 2;
+            }
+            Line::Eof => {
+                if !pending.is_empty() {
+                    eprintln!("zrun: incomplete command at end of input");
                     session.state.status = 2;
                 }
+                return Ok(session.finish());
             }
-            Line::Cancel => session.state.status = 130,
-            Line::Rejected => session.state.status = 2,
-            Line::Eof => return Ok(session.state.status),
         }
-        if let Some(exit) = session.state.exit {
-            return Ok(exit);
+        let terminate = signal.terminate.load(Ordering::SeqCst);
+        if terminate != 0 {
+            signal_hook::low_level::emulate_default_handler(terminate)?;
+            return Ok(128 + terminate as u8);
+        }
+        if session.state.exit.is_some() {
+            return Ok(session.finish());
         }
         if let Some(handoff) = session.state.terminal_handoff.take() {
             handoff.before_prompt(&session.state)?;
@@ -233,32 +315,135 @@ pub(super) fn command(script: &OsStr, args: Vec<OsString>, interactive_rc: bool)
         .to_str()
         .ok_or_else(|| error("native command is not UTF-8"))?;
     let mut session = Session::new(args)?;
+    session.state.expansion_exit = Some(127);
     if interactive_rc {
         session.startup();
         if let Some(code) = session.state.exit {
             return Ok(code);
         }
     }
-    for line in script.lines() {
-        session.line(line, io::stdin().is_terminal(), None)?;
-        if let Some(exit) = session.state.exit {
-            return Ok(exit);
-        }
-    }
-    Ok(session.state.status)
+    session.input(io::Cursor::new(script), io::stdin().is_terminal())?;
+    Ok(session.finish())
 }
 
 pub(super) fn source(input: impl BufRead, args: Vec<OsString>) -> io::Result<u8> {
     let mut session = Session::new(args)?;
-    for line in input.lines() {
-        let line = line?;
-        if line.len() > crate::execution::Batch::MAX_INPUT {
+    session.input(input, io::stdin().is_terminal())?;
+    Ok(session.finish())
+}
+
+impl Session {
+    fn input(&mut self, input: impl BufRead, tty: bool) -> io::Result<()> {
+        stream_commands(input, |source, number| {
+            self.state.line_number = number;
+            if let Err(error) = self.line(source, tty, None) {
+                if let Some(syntax) = error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<syntax::ZshSyntax>())
+                {
+                    eprintln!("zsh:{}: {syntax}", number + syntax.line.saturating_sub(1));
+                    self.state.exit = Some(1);
+                } else {
+                    return Err(error);
+                }
+            }
+            Ok(self.state.exit.is_none())
+        })
+    }
+}
+
+fn stream_commands(
+    input: impl BufRead,
+    mut ready: impl FnMut(&str, usize) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut pending = String::new();
+    let mut number = 0;
+    let mut start = 1;
+    let mut incomplete = None;
+    stream_lines(input, |line| {
+        number += 1;
+        if pending.is_empty() {
+            start = number;
+        }
+        pending.push_str(line);
+        if pending.len() > crate::execution::Batch::MAX_INPUT {
             return Err(error("command exceeded the input limit"));
         }
-        session.line(&line, io::stdin().is_terminal(), None)?;
-        if let Some(code) = session.state.exit {
-            return Ok(code);
+        match ready(&pending, start) {
+            Err(error) if syntax::incomplete(&error) => {
+                pending.push('\n');
+                incomplete = Some(error);
+                Ok(true)
+            }
+            result => {
+                pending.clear();
+                incomplete = None;
+                result
+            }
+        }
+    })?;
+    incomplete.map_or(Ok(()), Err)
+}
+
+fn stream_lines(
+    mut input: impl BufRead,
+    mut line_ready: impl FnMut(&str) -> io::Result<bool>,
+) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        // Allow both bytes of CRLF in addition to the command's byte budget.
+        if (&mut input)
+            .take(crate::execution::Batch::MAX_INPUT as u64 + 2)
+            .read_until(b'\n', &mut bytes)?
+            == 0
+        {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.len() > crate::execution::Batch::MAX_INPUT {
+            return Err(error("command exceeded the input limit"));
+        }
+        let line = std::str::from_utf8(&bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if !line_ready(line)? {
+            break;
         }
     }
-    Ok(session.state.status)
+    Ok(())
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::source;
+    use crate::execution::Batch;
+    use std::io::Cursor;
+
+    #[test]
+    fn streamed_command_limit_preserves_line_endings_and_bounds_reads() {
+        let mut comment = vec![b'#'; Batch::MAX_INPUT];
+        for ending in [b"\n".as_slice(), b"\r\n", b""] {
+            let mut bytes = comment.clone();
+            bytes.extend_from_slice(ending);
+            if !ending.is_empty() {
+                bytes.extend_from_slice(b"exit 7");
+            }
+            assert_eq!(
+                source(Cursor::new(bytes), vec![]).unwrap(),
+                if ending.is_empty() { 0 } else { 7 }
+            );
+        }
+        comment.extend_from_slice(b"padding\n");
+        let mut input = Cursor::new(comment);
+        assert_eq!(
+            source(&mut input, vec![]).unwrap_err().to_string(),
+            "command exceeded the input limit"
+        );
+        assert_eq!(input.position(), Batch::MAX_INPUT as u64 + 2);
+    }
 }

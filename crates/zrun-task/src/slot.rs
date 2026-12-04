@@ -38,6 +38,7 @@ pub(super) struct OwnedPoll<'a, T> {
 }
 
 impl<T> FutureSlot<T> {
+    #[inline(always)]
     pub(super) fn new(value: T) -> Self {
         Self {
             state: ScheduleState::new(),
@@ -45,14 +46,22 @@ impl<T> FutureSlot<T> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn wake(&self) -> bool {
         self.state.wake()
     }
 
+    #[inline(always)]
     pub(super) fn abort(&self) -> bool {
         self.state.abort()
     }
 
+    #[inline(always)]
+    pub(super) fn is_complete(&self) -> bool {
+        self.state.is_complete()
+    }
+
+    #[inline(always)]
     pub(super) fn begin(&self) -> Claim<'_, T> {
         match self.state.begin() {
             Begin::Skip => Claim::Skip,
@@ -68,6 +77,7 @@ impl<T> FutureSlot<T> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn shutdown(&self) -> Option<(T, CancelReason)> {
         self.state.shutdown().map(|reason| {
             // SAFETY: only a shutdown that claimed a non-running task returns
@@ -98,10 +108,12 @@ impl<T> OwnedPoll<'_, T> {
         &mut self.value
     }
 
+    #[inline(always)]
     pub(super) fn try_repoll(&self) -> bool {
         self.slot.state.try_repoll()
     }
 
+    #[inline(always)]
     pub(super) fn pending(self) -> Suspend<T> {
         let Self { slot, value } = self;
         slot.with_mut(|ptr| {
@@ -119,6 +131,7 @@ impl<T> OwnedPoll<'_, T> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn complete(self) -> T {
         self.slot.state.complete();
         self.value
