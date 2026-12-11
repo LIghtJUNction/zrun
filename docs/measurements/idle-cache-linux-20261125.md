@@ -75,3 +75,18 @@ this patch does not change it. Dropped tickets can retain bounded subscriptions
 until command completion/timeout. Sustained overload, large deduplication and
 disconnect storms, 24-hour soak, allocator behavior across platforms and real
 consumer workloads remain separate unverified gates. No deployment or release.
+
+## Cloud recheck, 2026-12-11
+
+Source `c261af236e3de0250298e46d37a1d0c091d1bb48`, Rust 1.100.0,
+Linux cloud workspace: `cargo test --locked -p zrun-cli` passed 101 tests;
+`cargo fmt --all -- --check` and strict CLI Clippy passed. One repetition of
+`python3 scripts/cache-memory.py /workspace/cargo-target/debug/zrun --repetitions 1`
+passed the Unix MCP byte-exact output, exit status, live TTL hit and expiry
+checks. This is a functional smoke, not a performance comparison or soak gate.
+
+The benchmark Popen boundary was audited: its executable is the explicitly
+supplied local binary, resolved to an absolute path; its socket path belongs to
+a temporary directory. It passes an argv list with `shell=False`, with no remote
+command input or shell interpolation. Shell escaping would alter the literal
+path. The synthetic command input remains generated locally by the probe.
