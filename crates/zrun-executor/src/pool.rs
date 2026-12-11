@@ -819,9 +819,7 @@ impl SharedPool {
                 return 0;
             }
             let was_empty = ready.is_empty();
-            let owner_had_work = !was_empty
-                || worker.buffered.load(Ordering::Relaxed)
-                || worker.retained.load(Ordering::Relaxed) != 0;
+            let owner_had_work = !was_empty;
             ready.extend(tasks);
             if was_empty && !ready.is_empty() {
                 self.ready_mask.set(owner);
@@ -834,9 +832,10 @@ impl SharedPool {
                 owner_had_work,
             )
         };
-        // When a compute queue already has runnable work, the previous
-        // publication or a consumer owns its wake. A consumer passes that
-        // notification on before entering a potentially blocking poll.
+        // Only work observed under the queue lock can coalesce this wake.
+        // Relaxed buffered/retained hints may still report local work after
+        // its owner has drained it and parked; they cannot own a notification.
+        // A consumer relays existing queued work before entering poll.
         if !local && !self.worker_driven_io && owner_had_work && matches!(arrival, Arrival::Spawn) {
             return visible_backlog;
         }
@@ -1239,6 +1238,35 @@ mod tests {
 
     use super::Pool;
     use crate::SpawnError;
+
+    #[test]
+    fn stale_local_work_hints_do_not_suppress_an_empty_queue_wake() {
+        for retained in [false, true] {
+            let mut pool = Pool::with_max_tasks(1, 4).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !pool.shared.worker_state.request_wake()
+                || !pool.shared.workers[0].parker.parking.is_armed()
+            {
+                assert!(Instant::now() < deadline, "worker did not park");
+                thread::yield_now();
+            }
+            // These relaxed atomics are advisory snapshots of worker-local
+            // queues. A producer may observe an old nonempty value after the
+            // worker has drained its local work and parked. Force that view.
+            if retained {
+                pool.shared.workers[0].retained.store(1, Ordering::Relaxed);
+            } else {
+                pool.shared.workers[0]
+                    .buffered
+                    .store(true, Ordering::Relaxed);
+            }
+            let (sent, received) = mpsc::channel();
+            let job = pool.spawn(async move { sent.send(()).unwrap() }).unwrap();
+            received.recv_timeout(Duration::from_secs(1)).unwrap();
+            pool.block_on(job).unwrap();
+            pool.shutdown();
+        }
+    }
 
     #[test]
     fn pool_reclaims_terminal_capacity_without_worker_registry_lock() {
