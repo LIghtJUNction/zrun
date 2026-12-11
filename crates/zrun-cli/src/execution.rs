@@ -8,9 +8,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use zrun::Timer;
 use zrun::io::Handle;
 use zrun::sync::{self, Receiver, Sender};
+use zrun::{Timer, TimerError};
 
 use crate::executor::{Executor, Spawner};
 use crate::output::{Budget, Reservation};
@@ -606,7 +606,17 @@ impl Broker {
 }
 
 async fn maintain_cache(shared: Arc<Shared>) {
-    while shared.timer.sleep(CACHE_SWEEP_INTERVAL).await.is_ok() {
+    loop {
+        match shared.timer.sleep(CACHE_SWEEP_INTERVAL).await {
+            Ok(()) => {}
+            Err(TimerError::CapacityExceeded { .. }) => {
+                // Other runtime tasks can release timer slots. Yield rather
+                // than permanently losing maintenance after transient pressure.
+                zrun::yield_now().await;
+                continue;
+            }
+            Err(_) => return,
+        }
         shared
             .state
             .lock()
@@ -896,7 +906,7 @@ impl Batch {
 mod cache_tests {
     use super::*;
 
-    fn insert(cache: &mut Cache, name: &str, expires: Instant) -> Weak<ResultRecord> {
+    fn insert(cache: &mut Cache, name: &str, expires: Instant) -> (Weak<Key>, Weak<ResultRecord>) {
         let key = Arc::new(Key {
             script: name.into(),
             args: Arc::default(),
@@ -916,7 +926,7 @@ mod cache_tests {
             error: None,
             encoding: Encoding::default(),
         });
-        let weak = Arc::downgrade(&result);
+        let weak = (Arc::downgrade(&key), Arc::downgrade(&result));
         cache.insert(key, result, name.len(), expires);
         weak
     }
@@ -928,18 +938,18 @@ mod cache_tests {
         let live = insert(&mut cache, "live", now + Duration::from_secs(10));
         let expired = insert(&mut cache, "expired", now + Duration::from_secs(1));
         cache.expire(now + Duration::from_secs(1));
-        assert!(expired.upgrade().is_none());
-        assert!(live.upgrade().is_some());
+        assert!(expired.0.upgrade().is_none() && expired.1.upgrade().is_none());
+        assert!(live.0.upgrade().is_some() && live.1.upgrade().is_some());
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.bytes, 4 + 2 * MAX_OUTPUT);
         cache.expire(now + Duration::from_secs(10));
-        assert!(live.upgrade().is_none());
+        assert!(live.0.upgrade().is_none() && live.1.upgrade().is_none());
         assert_eq!(cache.bytes, 0);
         assert!(cache.order.is_empty());
         // Reinsertion after sweeping must preserve eviction/accounting invariants.
         let next = insert(&mut cache, "next", now + Duration::from_secs(20));
-        assert!(next.upgrade().is_some());
+        assert!(next.0.upgrade().is_some() && next.1.upgrade().is_some());
         assert_eq!(cache.bytes, 4 + 2 * MAX_OUTPUT);
     }
 
@@ -964,7 +974,45 @@ mod cache_tests {
                 runtime_timer_sleep(&broker).await;
             })
             .unwrap();
-        assert!(weak.upgrade().is_none());
+        assert!(weak.0.upgrade().is_none() && weak.1.upgrade().is_none());
+        assert_eq!(broker.shared.state.lock().unwrap().cache.bytes, 0);
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn idle_maintenance_recovers_after_timer_capacity_returns() {
+        let mut runtime = Executor::Current(
+            zrun::Runtime::with_max_tasks(64).unwrap(),
+            zrun::io::Poller::new().unwrap(),
+        );
+        let timer = runtime.timer();
+        let reservations: Vec<_> = (0..64)
+            .map(|_| timer.sleep(Duration::from_secs(60)))
+            .collect();
+        let broker = Broker::new(
+            PathBuf::from("/bin/sh"),
+            runtime.io(),
+            timer,
+            &runtime.spawner(),
+            StatsSource::Mcp,
+        )
+        .unwrap();
+        let weak = insert(
+            &mut broker.shared.state.lock().unwrap().cache,
+            "capacity",
+            Instant::now() + Duration::from_millis(20),
+        );
+        runtime
+            .block_on(async {
+                // Let maintenance observe a full driver before freeing its slots.
+                zrun::yield_now().await;
+                zrun::yield_now().await;
+                assert!(weak.0.upgrade().is_some() && weak.1.upgrade().is_some());
+                drop(reservations);
+                runtime_timer_sleep(&broker).await;
+            })
+            .unwrap();
+        assert!(weak.0.upgrade().is_none() && weak.1.upgrade().is_none());
         assert_eq!(broker.shared.state.lock().unwrap().cache.bytes, 0);
         runtime.shutdown();
     }
