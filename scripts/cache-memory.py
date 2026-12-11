@@ -52,7 +52,7 @@ def probe(binary):
         env.update(ZRUN_SHELL='/bin/sh', ZRUN_WORKERS='1')
         # Audited local benchmark input: main resolves the explicitly supplied binary.
         # argv is passed directly to exec; no shell parses this path or the socket.
-        server = subprocess.Popen([binary, 'mcp', '--unix', endpoint], env=env, shell=False,
+        server = subprocess.Popen([binary, 'mcp', '--unix', endpoint], env=env, shell=False,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   preexec_fn=limits, start_new_session=True)
         stop = threading.Event()
