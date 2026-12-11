@@ -50,7 +50,9 @@ def probe(binary):
         endpoint = str(Path(directory) / 'daemon.sock')
         env = {k: v for k, v in os.environ.items() if not k.startswith('ZRUN_')}
         env.update(ZRUN_SHELL='/bin/sh', ZRUN_WORKERS='1')
-        server = subprocess.Popen([binary, 'mcp', '--unix', endpoint], env=env,
+        # Audited local benchmark input: main resolves the explicitly supplied binary.
+        # argv is passed directly to exec; no shell parses this path or the socket.
+        server = subprocess.Popen([binary, 'mcp', '--unix', endpoint], env=env, shell=False,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   preexec_fn=limits, start_new_session=True)
         stop = threading.Event()
