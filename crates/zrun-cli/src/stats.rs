@@ -147,17 +147,18 @@ fn read_snapshot<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("invalid stats snapshot"));
     }
-    serde_json::from_reader(file.take(4096)).map_err(io::Error::other)
+    serde_json::from_reader(io::BufReader::new(file.take(4096))).map_err(io::Error::other)
 }
 
 fn write_snapshot(path: &Path, pending: &Path, snapshot: &impl Serialize) -> io::Result<()> {
+    let bytes = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(pending)?;
-    let result = serde_json::to_writer(&mut file, snapshot)
-        .map_err(io::Error::other)
+    let result = file
+        .write_all(&bytes)
         .and_then(|()| fs::rename(pending, path));
     if result.is_err() {
         let _ = fs::remove_file(pending);
