@@ -290,37 +290,34 @@ def validate_sample(raw, engine, scenario, tasks, workers, yields, latency_sampl
         return "checksum mismatch"
     if scenario == "pending_memory" and (raw.get("pending_polled_tasks") != tasks or raw.get("cancelled_tasks") != tasks):
         return "pending task accounting mismatch"
-    if not isinstance(raw.get("metrics"), dict):
+    metrics = raw.get("metrics")
+    if not isinstance(metrics, dict):
         return "missing metrics object"
-    if scenario == "batch_join":
-        metrics = raw["metrics"]
-        elapsed = metrics.get("elapsed_ns")
-        submission = metrics.get("submission_ns")
-        throughput = metrics.get("batch_join_ops_per_sec")
+    elapsed = metrics.get("elapsed_ns")
+    operations = tasks * yields if scenario == "yield" else tasks
+    if scenario in ("spawn_join", "contended_spawn", "batch_join", "yield"):
+        metric = "wake_ops_per_sec" if scenario == "yield" else f"{scenario}_ops_per_sec"
+        throughput = metrics.get(metric)
         if (not finite_number(elapsed) or elapsed <= 0
-            or not finite_number(submission) or not 0 < submission <= elapsed
-            or not finite_number(throughput)
-            or not math.isclose(throughput, tasks * 1e9 / elapsed, rel_tol=1e-12)):
+                or not finite_number(throughput)
+                or not math.isclose(throughput, operations * 1e9 / elapsed, rel_tol=1e-12)):
+            return f"invalid {scenario} throughput or elapsed time"
+    if scenario == "batch_join":
+        submission = metrics.get("submission_ns")
+        if not finite_number(submission) or not 0 < submission <= elapsed:
             return "invalid batch submission/completion timing"
     if scenario == "yield":
-        metrics = raw["metrics"]
         cpu = metrics.get("yield_process_cpu_ns")
         per_wake = metrics.get("yield_cpu_ns_per_wake")
-        if metrics.get("wake_ops") != tasks * yields:
+        if metrics.get("wake_ops") != operations:
             return "invalid wake count"
         if (cpu is not None or per_wake is not None) and (
             not finite_number(cpu) or cpu <= 0 or not finite_number(per_wake)
-            or not math.isclose(per_wake, cpu / (tasks * yields), rel_tol=1e-12)
+            or not math.isclose(per_wake, cpu / operations, rel_tol=1e-12)
         ):
             return "invalid CPU measurement or wake count"
-    if scenario == "contended_spawn":
-        metrics = raw["metrics"]
-        elapsed = metrics.get("elapsed_ns")
-        throughput = metrics.get("contended_spawn_ops_per_sec")
-        if (raw.get("producers") != 4 or not finite_number(elapsed) or elapsed <= 0
-                or not finite_number(throughput)
-                or not math.isclose(throughput, tasks * 1e9 / elapsed, rel_tol=1e-12)):
-            return "invalid contended spawn timing"
+    if scenario == "contended_spawn" and raw.get("producers") != 4:
+        return "invalid contended spawn producer count"
     if scenario == "batch_external_wake_latency":
         overlapping = raw.get("wakes_started_before_submission_returned")
         if type(overlapping) is not int or not 0 < overlapping <= tasks:
@@ -331,11 +328,11 @@ def validate_sample(raw, engine, scenario, tasks, workers, yields, latency_sampl
             return "invalid raw latency samples"
         expected = quantile(values, 0.99)
         metric = scenario.removesuffix("_latency") + "_p99_ns"
-        actual = raw["metrics"].get(metric)
+        actual = metrics.get(metric)
         if not finite_number(actual) or not math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-6):
             return "P99 disagrees with raw latency samples"
         if scenario == "contended_spawn":
-            p50 = raw["metrics"].get("contended_spawn_p50_ns")
+            p50 = metrics.get("contended_spawn_p50_ns")
             if not finite_number(p50) or not math.isclose(p50, quantile(values, 0.5), rel_tol=1e-9, abs_tol=1e-6):
                 return "P50 disagrees with raw submission latency samples"
     return None
@@ -438,6 +435,24 @@ def self_test():
                 self.assertIsNone(validate_sample(sample, *args))
                 sample["metrics"][metric] = 10
                 self.assertIsNotNone(validate_sample(sample, *args))
+        def test_throughput_matches_work_and_elapsed_time(self):
+            for scenario, metric, rate, extra in (
+                ("spawn_join", "spawn_join_ops_per_sec", 2500000, {}),
+                ("yield", "wake_ops_per_sec", 12500000, {"wake_ops": 15}),
+                ("batch_join", "batch_join_ops_per_sec", 2500000, {"submission_ns": 800}),
+            ):
+                sample = {"schema_version": 1, "engine": "zrun", "scenario": scenario,
+                          "tasks": 3, "workers": 1, "completed_tasks": 3, "active_tasks": 0,
+                          "checksum": 3, "correctness": True, "status": "ok", "build": {},
+                          "config": {"yields": 5, "latency_samples": 3, "hold_ms": 20},
+                          "metrics": {"elapsed_ns": 1200, metric: rate, **extra}}
+                args = ("zrun", scenario, 3, 1, 5, 3, 20)
+                self.assertIsNone(validate_sample(sample, *args))
+                for field, value in ((metric, None), (metric, rate * 1000),
+                                     ("elapsed_ns", 0), ("elapsed_ns", 1201)):
+                    with self.subTest(scenario=scenario, field=field, value=value):
+                        broken = dict(sample, metrics=dict(sample["metrics"], **{field: value}))
+                        self.assertIsNotNone(validate_sample(broken, *args))
         def test_contended_producers_and_timing(self):
             sample = {"schema_version": 1, "engine": "zrun", "scenario": "contended_spawn",
                       "tasks": 2, "workers": 1, "producers": 4, "completed_tasks": 2,
