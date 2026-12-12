@@ -1,5 +1,9 @@
 # zrun
 
+<!-- readmeter:views -->
+![README](https://github.com/LIghtJUNction/gh-readmeter/releases/download/portfolio-readmeters/repo-1468901042.gif)![README views (estimated)](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2FLIghtJUNction%2Fgh-readmeter%2Freleases%2Fassets%2F872101880&query=%24.download_count&label=README%20%E6%9F%A5%E7%9C%8B%E6%AC%A1%E6%95%B0%EF%BC%88%E4%BC%B0%E7%AE%97%EF%BC%89&style=flat-square&labelColor=24292f&color=087f70)
+<!-- /readmeter:views -->
+
 zrun 提供独立的 Rust 异步运行时和面向 AI agent 的 Linux 命令执行服务。终端、批量脚本和 MCP 客户端可以向同一个进程提交命令。服务为可复用命令合并并发请求，缓存有明确输入版本的成功结果，并限制进程数、排队字节数和输出大小。
 
 运行时的长期目标是成为 Tokio 的替代选项。当前核心提供 **P0 单线程调度器、任务生命周期、定时器和结果通道**，另外通过 `io` feature 提供异步 TCP、Unix socket 和 Unix 文件描述符。单线程可以用 `Runtime::block_on_with_io` 同时推进任务、定时器和 I/O。Tokio 位于独立比较程序，多线程候选 `Pool` 与性能门槛见[阶段计划](docs/plan.md)。
