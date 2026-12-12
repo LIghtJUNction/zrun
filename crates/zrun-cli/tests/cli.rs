@@ -496,6 +496,39 @@ fn local_stats_survive_cli_exit_and_count_managed_jobs_once() {
 }
 
 #[test]
+fn local_batch_stats_match_coalesced_and_cached_deliveries() {
+    let directory = Directory::new();
+    let mut batch = zrun();
+    batch
+        .arg("batch")
+        .env("XDG_RUNTIME_DIR", &directory.0)
+        .env_remove("ZRUN_VALKEY_SOCKET");
+    // Keep submitting after the initial in-flight window has completed.
+    let input = format!("{}\n", reusable()).repeat(256);
+    let records = lines(&process_input(batch, &input));
+    assert_eq!(records.len(), 256);
+    let count = |kind: &str| {
+        records
+            .iter()
+            .filter(|row| row["disposition"] == kind)
+            .count()
+    };
+    assert_eq!(count("executed"), 1);
+    assert!(count("coalesced") > 0 && count("cached") > 0);
+
+    let output = zrun()
+        .arg("--stats")
+        .env("XDG_RUNTIME_DIR", &directory.0)
+        .output()
+        .unwrap();
+    let report = lines(&output).pop().unwrap();
+    assert_eq!(report["local_started"], 1);
+    assert_eq!(report["avoided"], 255);
+    assert_eq!(report["counters"]["coalesced"], count("coalesced"));
+    assert_eq!(report["counters"]["memory_hits"], count("cached"));
+}
+
+#[test]
 fn forwarded_cli_commands_are_counted_only_by_the_broker() {
     let directory = Directory::new();
     let socket = directory.0.join("mcp.sock");

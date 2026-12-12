@@ -12,6 +12,7 @@ SHARED = {
     "parameter-length": """x=hello; printf '%s' "${#x}" """,
     "parameter-substring": """x=hello; printf '%s' "${x:1:2}" """,
     "parameter-replace": """x=banana; printf '%s' "${x//a/X}" """,
+    "parameter-suffix-replace": """v=a.txt.tag.tag; printf '<%s>' "${v/%.tx?/X}" "${v/%.ta?/Y}" "${v/%.*tag/Z}" """,
     "parameter-assign-default": """printf '%s:' "${v:=x}"; printf '%s' "$v" """,
     "parameter-alternative": """v=x; printf '%s' "${v:+yes}" """,
     "parameter-prefix-trim": """v=foo/bar; printf '%s' "${v##*/}" """,

@@ -1,6 +1,19 @@
 #![cfg(target_os = "linux")]
 use std::process::Command;
 
+fn run_pty(args: &[&str]) {
+    let output = Command::new("python3")
+        .args(args)
+        .arg(env!("CARGO_BIN_EXE_zrun"))
+        .output()
+        .expect("python3 PTY harness");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn native_command_and_async_preserve_arguments_state_and_exit_codes() {
     let bin = env!("CARGO_BIN_EXE_zrun");
@@ -21,7 +34,9 @@ fn native_command_and_async_preserve_arguments_state_and_exit_codes() {
 #[test]
 fn native_pty_owns_foreground_recovers_from_interrupt_and_reaps_tasks_on_eof() {
     // Python supplies a controlling PTY; this checks process and terminal behavior end to end.
-    let output=Command::new("python3").args(["-c",r#"
+    run_pty(&[
+        "-c",
+        r#"
 import os,pty,re,select,signal,sys,termios,time,tempfile
 binary=sys.argv[1]
 with tempfile.TemporaryDirectory() as root:
@@ -83,12 +98,8 @@ with tempfile.TemporaryDirectory() as root:
    try:os.kill(pid,signal.SIGKILL);os.waitpid(pid,0)
    except ProcessLookupError:pass
   os.close(fd)
-"#,env!("CARGO_BIN_EXE_zrun")]).output().expect("python3 PTY harness");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+"#,
+    ]);
 }
 
 #[test]
@@ -177,19 +188,10 @@ fn noninteractive_foreground_program_keeps_the_callers_process_group() {
 
 #[test]
 fn native_prompt_tracks_directory_git_status_and_terminal_capabilities() {
-    let output = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/native_prompt.py"
-        ))
-        .arg(env!("CARGO_BIN_EXE_zrun"))
-        .output()
-        .expect("python3 PTY harness");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_pty(&[concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/native_prompt.py"
+    )]);
 }
 
 #[test]
@@ -206,27 +208,17 @@ fn native_shell_version_probe_is_machine_readable_without_a_terminal() {
 
 #[test]
 fn interactive_editor_completes_before_enter_and_restores_the_terminal() {
-    let output = Command::new("python3")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/native_editor.py"
-        ))
-        .arg(env!("CARGO_BIN_EXE_zrun"))
-        .output()
-        .expect("python3 PTY harness");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    run_pty(&[concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/native_editor.py"
+    )]);
 }
 
 #[test]
 fn native_read_hides_input_exports_value_and_recovers_from_interrupt() {
-    let output = Command::new("python3")
-        .args([
-            "-c",
-            r#"
+    run_pty(&[
+        "-c",
+        r#"
 import os, pty, select, signal, sys, tempfile, termios, time
 
 binary = sys.argv[1]
@@ -276,15 +268,7 @@ with tempfile.TemporaryDirectory() as root:
         os.waitpid(pid, 0)
         os.close(fd)
 "#,
-            env!("CARGO_BIN_EXE_zrun"),
-        ])
-        .output()
-        .expect("python3 PTY harness");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    ]);
 }
 
 #[test]

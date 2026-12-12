@@ -281,11 +281,12 @@ pub(super) fn replace(
             .chain([suffix.len()]);
         let mut matched = None;
         for end in ends.rev() {
-            if matches!(mode, Suffix) && end != suffix.len() {
-                continue;
-            }
             if match_posix(pattern, &suffix[..end])? {
                 matched = Some(end);
+                break;
+            }
+            // Shorter candidates cannot reach the end of the value.
+            if matches!(mode, Suffix) {
                 break;
             }
         }
