@@ -1029,8 +1029,8 @@ dependencies = [
 
 [[package]]
 name = "z64"
-version = "0.1.2"
-source = "git+https://github.com/LIghtJUNction/z64.git#7d7ade9c1612fac91b8bddffc26235847a1f5f3d"
+version = "0.1.3"
+source = "git+https://github.com/LIghtJUNction/z64.git#354a5e0359e3f8c51adab53a69f61845d9103cc8"
 
 [[package]]
 name = "zerocopy"
@@ -1055,7 +1055,7 @@ dependencies = [
 [[package]]
 name = "zguard"
 version = "0.1.0"
-source = "git+https://github.com/LIghtJUNction/zguard.git#6772b932a65e18f64e13591dee6edb2f6b099406"
+source = "git+https://github.com/LIghtJUNction/zguard.git#6dc4b7744142a6a880a8b14f9f9aabc136ccb520"
 
 [[package]]
 name = "zmij"
@@ -1065,8 +1065,8 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zplugin"
-version = "0.3.1"
-source = "git+https://github.com/LIghtJUNction/zplugin.git#a1a524ff9499415e83725904963c34919aba64db"
+version = "0.3.2"
+source = "git+https://github.com/LIghtJUNction/zplugin.git#0292ecb451e25d3069d0c16476eb98e0542a3f04"
 dependencies = [
  "zplugin-macros",
  "zsys",
@@ -1074,8 +1074,8 @@ dependencies = [
 
 [[package]]
 name = "zplugin-macros"
-version = "0.3.1"
-source = "git+https://github.com/LIghtJUNction/zplugin.git#a1a524ff9499415e83725904963c34919aba64db"
+version = "0.3.2"
+source = "git+https://github.com/LIghtJUNction/zplugin.git#0292ecb451e25d3069d0c16476eb98e0542a3f04"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1166,5 +1166,5 @@ version = "0.1.0-p0.17"
 
 [[package]]
 name = "zsys"
-version = "0.1.1"
-source = "git+https://github.com/LIghtJUNction/zsys.git#44dbc7f57ad2ba3336b95dde51f4a24005ea8d68"
+version = "0.1.2"
+source = "git+https://github.com/LIghtJUNction/zsys.git#7448196148e5f6f3f34bcde4ab9047a154b47ec1"
